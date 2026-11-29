@@ -27,7 +27,7 @@ Copy-Item .env.example .env
 ```
 
 - `APP_PASSWORD`：生产环境必须设置；`APP_USERNAME` 默认 `admin`。
-- `DATABASE_URL`：**必填**，PostgreSQL 连接串（项目数据库已从 SQLite 切换为 PostgreSQL）。本地直装用 `postgresql+psycopg://user:pass@127.0.0.1:5432/video_reverse_studio`；Docker 部署用主机名 `db` 并同时设置 `VRS_PG_PASSWORD`（详见 `.env.example` 与 `DEPLOY.md`）。
+- `DATABASE_URL`：PostgreSQL 连接串（生产/Docker 部署必配；留空则回退本地 SQLite `data/app.db`，便于本地零依赖开发）。本地直装用 `postgresql+psycopg://user:pass@127.0.0.1:5432/video_reverse_studio`；Docker 部署用主机名 `db` 并同时设置 `VRS_PG_PASSWORD`（详见 `.env.example` 与 `DEPLOY.md`）。
 - `MAX_UPLOAD_MB` / `MAX_REQUEST_MB` / `MAX_COMMENT_BODY_KB`：上传、普通 JSON 与公开评论的请求体上限。
 - `MAX_ACTIVE_JOBS` / `MAX_ACTIVE_GENERATION_JOBS`：分析与视频生成分别限流，不再互相挤占。
 - `TASK_LEASE_S` / `TASK_MAX_ATTEMPTS`：持久任务租约与重试预算，长任务会自动续租。

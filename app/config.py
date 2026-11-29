@@ -30,8 +30,8 @@ class Settings(BaseSettings):
     auth_failure_window_s: int = Field(default=60, ge=1, le=3600)
     # 运行数据目录（上传文件、生成产物等）；相对路径按仓库根解析
     data_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / "data")
-    # PostgreSQL 连接串（必填），格式 postgresql+psycopg://user:pass@host:5432/dbname；
-    # 通过环境变量 DATABASE_URL 或 .env 提供，模板见 .env.example
+    # PostgreSQL 连接串，格式 postgresql+psycopg://user:pass@host:5432/dbname；
+    # 通过环境变量 DATABASE_URL 或 .env 提供，模板见 .env.example；留空则回退 SQLite
     database_url: str = ""
 
     # 文本/视觉模型提供方；mock 表示不调用外部服务，全部走确定性模拟
@@ -110,15 +110,11 @@ class Settings(BaseSettings):
 
     @property
     def db_url(self) -> str:
-        """Return the PostgreSQL URL configured via DATABASE_URL (required)."""
-        # 项目数据库已切换为 PostgreSQL：不再回退 SQLite，未配置直接报错并给出指引
+        """Return the configured database URL, falling back to local SQLite."""
         if self.database_url:
             return self.database_url
-        raise RuntimeError(
-            "DATABASE_URL 未配置：项目数据库使用 PostgreSQL，"
-            "请在 .env 中设置连接串（模板见 .env.example），"
-            "本地开发示例：postgresql+psycopg://vrs_app:密码@127.0.0.1:5432/video_reverse_studio"
-        )
+        # 未配置 PostgreSQL 时回退本地 SQLite（data/app.db），便于本地开发
+        return f"sqlite:///{(self.data_dir / 'app.db').as_posix()}"
 
 
 @lru_cache(maxsize=1)
