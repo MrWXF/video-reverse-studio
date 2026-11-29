@@ -90,8 +90,10 @@ def _ensure_idle(
     capacity_reserved: bool = False,
 ) -> None:
     """Reject mutations while a project job is active or capacity is unavailable."""
+    # 项目状态非空闲（排队/运行中）时直接拒绝编辑
     if project.status in {"queued", "running"}:
         raise TimelineConflictError("项目正在分析，暂时不能编辑时间轴")
+    # 再查任务表兜底，防止项目状态与任务状态不同步
     active = db.scalar(
         select(Job).where(
             Job.project_id == project.id,
@@ -100,6 +102,7 @@ def _ensure_idle(
     )
     if active is not None:
         raise TimelineConflictError("该项目已有活动任务，请等待完成后再编辑时间轴")
+    # 未预留并发额度时，检查全局分析槽位是否还有富余
     if not capacity_reserved and not capacity.has_capacity(settings.max_active_jobs):
         raise TimelineCapacityError("当前分析任务已达并发上限，请稍后重试")
 
@@ -111,6 +114,7 @@ def _queue_job(
     shot_ids: list[int],
 ) -> Job:
     """Create a queued timeline job, mark the project queued, and flush the row."""
+    # metrics 携带动作类型与受影响镜头 id，worker 据此取参
     job = Job(
         id=str(uuid.uuid4()),
         project_id=project.id,
@@ -119,6 +123,7 @@ def _queue_job(
         progress=0.0,
         metrics={"mode": "timeline", "action": action, "shot_ids": shot_ids},
     )
+    # 项目同步标记为排队；flush 落行但不提交，事务边界留给调用方
     project.status = "queued"
     db.add(job)
     db.flush()
@@ -133,6 +138,7 @@ def _audit(
     changes: dict,
 ) -> None:
     """Record a per-shot audit event when there are actual field changes."""
+    # 无实际字段变更则不写审计事件
     if not changes:
         return
     db.add(
@@ -156,6 +162,7 @@ def invalidate_prompt_mappings(
     This helper mutates ORM objects but does not commit; the caller owns the
     surrounding timeline transaction.
     """
+    # 找出所有引用该视频项目的提示词方案
     projects = db.scalars(
         select(PromptProject).where(PromptProject.source_project_id == project_id)
     ).all()
@@ -163,10 +170,12 @@ def invalidate_prompt_mappings(
     for project in projects:
         plan = dict(project.plan_json or {})
         warnings = list(plan.get("warnings") or [])
+        # 警告已存在则跳过，避免重复追加
         if warning in warnings:
             continue
         warnings.append(warning)
         plan["warnings"] = warnings
+        # 原地改写 plan_json 的 warnings 并刷新更新时间；不提交，由外层事务统一落库
         project.plan_json = plan
         project.updated_at = datetime.now(timezone.utc)
         changed += 1
@@ -189,6 +198,7 @@ def update_boundary(
     """
     _ensure_idle(db, project, settings, capacity_reserved=capacity_reserved)
     shots = _ordered_shots(db, project.id)
+    # 定位目标镜头；最后一个镜头没有右侧邻居，也就没有可调边界
     position = next((index for index, shot in enumerate(shots) if shot.id == shot_id), None)
     if position is None:
         raise TimelineNotFoundError("镜头不存在")
@@ -197,6 +207,7 @@ def update_boundary(
 
     left = shots[position]
     right = shots[position + 1]
+    # 最小时长取配置值但至少 0.1s；边界合法区间需同时保住左右镜头的最小时长
     minimum = max(0.1, float(settings.min_shot_seconds))
     boundary = round(float(boundary_s), 3)
     lower = round(left.start_s + minimum, 3)
@@ -207,9 +218,11 @@ def update_boundary(
         raise TimelineValidationError(
             f"边界必须位于 {lower:.3f}s 到 {upper:.3f}s 之间"
         )
+    # 偏差小于 0.5ms 视为没有变化，直接拒绝
     if abs(boundary - left.end_s) < 0.0005:
         raise TimelineValidationError("边界没有变化")
 
+    # 同一事务内同时改写左镜头结尾与右镜头开头
     left_before = round(left.end_s, 3)
     right_before = round(right.start_s, 3)
     left.end_s = boundary
@@ -228,6 +241,7 @@ def update_boundary(
         "timeline_boundary",
         {"start_s": {"before": right_before, "after": boundary}},
     )
+    # 失效提示词映射、排队重分析任务，与审计事件一并提交
     invalidated = invalidate_prompt_mappings(db, project.id)
     affected = [left.id, right.id]
     job = _queue_job(db, project, "boundary", affected)
@@ -251,6 +265,7 @@ def split_shot(
     if shot is None:
         raise TimelineNotFoundError("镜头不存在")
 
+    # 拆分点两侧都必须保住最小时长，否则无法拆分
     minimum = max(0.1, float(settings.min_shot_seconds))
     point = round(float(split_at), 3)
     lower = round(shot.start_s + minimum, 3)
@@ -263,14 +278,17 @@ def split_shot(
         )
 
     original_end = round(shot.end_s, 3)
+    # 复制原镜头分析结果并追加“待重分析”标记，新镜头先继承旧数据
     analysis = dict(shot.analysis or {})
     analysis["evidence"] = [
         *(analysis.get("evidence") or []),
         SPLIT_PENDING_NOTE,
     ]
+    # 排在目标之后的镜头 index 全体 +1，腾出新位置
     for item in shots:
         if item.index > shot.index:
             item.index += 1
+    # 新镜头占后半段：关键帧与字幕清空、置信度归零，等待重分析补齐
     new_shot = Shot(
         project_id=project.id,
         index=shot.index + 1,
@@ -282,6 +300,7 @@ def split_shot(
         confidence=0.0,
         analysis=analysis,
     )
+    # 原镜头截断为前半段；flush 让新镜头拿到 id 供审计与任务参数使用
     shot.end_s = point
     db.add(new_shot)
     db.flush()
@@ -295,6 +314,7 @@ def split_shot(
             "split_at": {"before": original_end, "after": point},
         },
     )
+    # 失效映射并排队重分析，与上述结构改动一并提交
     invalidated = invalidate_prompt_mappings(db, project.id)
     affected = [shot.id, new_shot.id]
     job = _queue_job(db, project, "split", affected)
@@ -312,6 +332,7 @@ def merge_shots(
 ) -> TimelineMutation:
     """Merge two adjacent shots, reindex the remainder, and queue re-analysis."""
     _ensure_idle(db, project, settings, capacity_reserved=capacity_reserved)
+    # 去重后必须恰好剩两个不同镜头
     unique_ids = list(dict.fromkeys(int(item) for item in shot_ids))
     if len(unique_ids) != 2:
         raise TimelineValidationError("一次只能合并两个不同的相邻镜头")
@@ -319,6 +340,7 @@ def merge_shots(
     positions = {shot.id: index for index, shot in enumerate(shots)}
     if any(shot_id not in positions for shot_id in unique_ids):
         raise TimelineNotFoundError("待合并镜头不存在")
+    # 按时间顺序取出左右镜头，并校验两者相邻
     ordered = sorted(unique_ids, key=lambda item: positions[item])
     left = shots[positions[ordered[0]]]
     right = shots[positions[ordered[1]]]
@@ -327,10 +349,12 @@ def merge_shots(
 
     original_end = round(left.end_s, 3)
     merged_end = round(right.end_s, 3)
+    # 左镜头吸收右镜头：结束点延长到右镜头末尾，字幕用空格拼接
     left.end_s = merged_end
     left.transcript = " ".join(
         part for part in (left.transcript.strip(), right.transcript.strip()) if part
     )
+    # 分析结果追加“合并待重分析”标记
     analysis = dict(left.analysis or {})
     analysis["evidence"] = [
         *(analysis.get("evidence") or []),
@@ -344,11 +368,13 @@ def merge_shots(
         "timeline_merge",
         {"end_s": {"before": original_end, "after": merged_end}},
     )
+    # 删除右镜头后，剩余镜头从 1 开始重新连续编号
     db.delete(right)
     db.flush()
     remaining = [item for item in shots if item.id != right.id]
     for index, item in enumerate(remaining, start=1):
         item.index = index
+    # 受影响镜头只记左镜头（右镜头已删除），随后排队重分析并提交
     invalidated = invalidate_prompt_mappings(db, project.id)
     affected = [left.id]
     job = _queue_job(db, project, "merge", affected)
@@ -366,11 +392,13 @@ def queue_reanalysis(
 ) -> TimelineMutation:
     """Queue keyframe and vision re-analysis for one existing shot."""
     _ensure_idle(db, project, settings, capacity_reserved=capacity_reserved)
+    # 按 id + 项目归属双重校验镜头存在
     shot = db.scalar(
         select(Shot).where(Shot.id == shot_id, Shot.project_id == project.id)
     )
     if shot is None:
         raise TimelineNotFoundError("镜头不存在")
+    # 用“镜头已重分析”专属警告失效提示词映射，再排队任务
     invalidated = invalidate_prompt_mappings(db, project.id, SHOT_ANALYSIS_WARNING)
     affected = [shot.id]
     job = _queue_job(db, project, "reanalyze", affected)
@@ -416,16 +444,19 @@ def _align_transcripts(
     settings: Settings,
 ) -> str:
     """Best-effort transcribe the source and attach overlapping text to each shot."""
+    # 未配置 ASR 提供方时直接跳过
     if settings.asr_provider.lower().strip() in ("", "none"):
         return "disabled"
     root = project_dir(project.id, settings)
     audio_path = root / "audio.wav"
+    # 抽取音频并整段转写；失败只告警不中断（尽力而为）
     try:
         media.extract_audio(ffmpeg, source, audio_path)
         transcripts = asr.transcribe(audio_path, settings)
     except Exception as exc:
         logger.warning("timeline ASR skipped: %s", exc)
         return "failed"
+    # 把整段转写按时间区间切分回填到各镜头
     for shot in shots:
         shot.transcript = fusion.attach_transcript(
             transcripts, shot.start_s, shot.end_s
@@ -446,9 +477,11 @@ def _execute_timeline(
     Progress and partial results are committed incrementally so the UI can
     observe the job. Cancellation is checked between expensive media steps.
     """
+    # 校验源视频仍在磁盘上
     source = Path(project.source_path)
     if not source.is_file():
         raise RuntimeError("源视频文件不存在")
+    # 只取任务指定的镜头，按时间轴顺序处理
     shots = list(
         db.scalars(
             select(Shot)
@@ -459,33 +492,40 @@ def _execute_timeline(
     if not shots:
         raise RuntimeError("没有找到需要重新分析的镜头")
 
+    # 阶段一：探测媒体元数据并定位 ffmpeg
     _update_job(db, job, status="running", step="timeline_probing", progress=0.03)
     meta = media.probe(source, settings)
     ffmpeg = media.resolve_ffmpeg(settings.ffmpeg_bin)
     if not ffmpeg:
         raise RuntimeError("未找到 ffmpeg，请安装 imageio-ffmpeg 或系统 ffmpeg")
+    # 每个昂贵媒体步骤之间都检查用户取消
     _check_cancelled(db, job)
 
+    # 阶段二：转写音频并对齐字幕
     _update_job(db, job, step="timeline_transcribing", progress=0.08)
     asr_status = _align_transcripts(db, project, shots, source, ffmpeg, settings)
     _check_cancelled(db, job)
 
+    # 阶段三：逐镜抽取关键帧（进度 0.12→0.45）
     _update_job(db, job, step="timeline_extracting", progress=0.12)
     frames_dir = project_dir(project.id, settings) / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     frames: dict[int, Path] = {}
+    # 关键帧取镜头中点，路径存为相对 data_dir 的 POSIX 路径
     for index, shot in enumerate(shots, start=1):
         midpoint = shot.start_s + max(0.0, shot.end_s - shot.start_s) / 2
         frame = frames_dir / f"shot_{shot.id:06d}.jpg"
         media.extract_keyframe(ffmpeg, source, midpoint, frame)
         shot.keyframe_path = frame.relative_to(settings.data_dir).as_posix()
         frames[shot.id] = frame
+        # 逐帧提交，进度按完成比例推进
         db.commit()
         _update_job(
             db, job, progress=0.12 + 0.33 * index / max(1, len(shots))
         )
         _check_cancelled(db, job)
 
+    # 阶段四：视觉模型逐镜分析（进度 0.48→0.88）
     _update_job(db, job, step="timeline_analyzing", progress=0.48)
     gateway = LLMGateway(settings)
     for index, shot in enumerate(shots, start=1):
@@ -498,6 +538,7 @@ def _execute_timeline(
             shot.transcript,
             meta,
         )
+        # 分析结果连同来源与置信度落库
         shot.analysis = analysis.model_dump(mode="json")
         shot.origin = analysis.origin
         shot.confidence = analysis.confidence
@@ -507,11 +548,14 @@ def _execute_timeline(
         )
         _check_cancelled(db, job)
 
+    # 阶段五：重建参考配方并收尾
     _update_job(db, job, step="timeline_fusing", progress=0.92)
+    # 重新加载项目，防止执行期间被删除
     project = db.get(Project, project.id)
     if project is None:
         raise RuntimeError("项目已被删除")
     rebuild_project_recipe(project, settings)
+    # 合并 LLM 用量、执行元数据与请求标识后标记任务与项目完成
     job.metrics = {
         **(job.metrics or {}),
         **gateway.stats(),
@@ -532,11 +576,13 @@ def run_timeline_reanalysis(
 ) -> None:
     """Re-extract frames and analyze only the affected shots."""
     settings = get_settings()
+    # 日志上下文绑定任务 id；外层已预留槽位则复用，否则需自行抢占
     request_id_ctx.set(f"timeline-{job_id}")
     slot_held = reserved or capacity.is_reserved("analysis")
     if not slot_held:
         slot_held = capacity.acquire_job(settings.max_active_jobs, kind="analysis")
         if not slot_held:
+            # 抢不到槽位：开独立会话把任务与项目同时标记为失败
             with SessionLocal() as db:
                 project = db.get(Project, project_id)
                 job = db.get(Job, job_id)
@@ -555,9 +601,11 @@ def run_timeline_reanalysis(
             if project is None or job is None:
                 logger.error("timeline project or job missing: %s / %s", project_id, job_id)
                 return
+            # 取消信号与普通异常分开处理：取消标记 cancelled，异常标记 failed
             try:
                 _execute_timeline(db, project, job, shot_ids, settings)
             except TimelineCancelled:
+                # 回滚未提交改动后重读记录，落库取消状态
                 db.rollback()
                 project = db.get(Project, project_id)
                 job = db.get(Job, job_id)
@@ -569,6 +617,7 @@ def run_timeline_reanalysis(
                     job.updated_at = datetime.now(timezone.utc)
                     db.commit()
             except Exception as exc:
+                # 回滚后重读记录，写入脱敏错误信息
                 db.rollback()
                 project = db.get(Project, project_id)
                 job = db.get(Job, job_id)
@@ -581,5 +630,6 @@ def run_timeline_reanalysis(
                     job.updated_at = datetime.now(timezone.utc)
                     db.commit()
     finally:
+        # 只释放自己抢占的分析槽位（外部预留的不动）
         if slot_held and not capacity.is_owned("analysis"):
             capacity.release_job("analysis")

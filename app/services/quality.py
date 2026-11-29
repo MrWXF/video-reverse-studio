@@ -46,6 +46,7 @@ def _ratio(numerator: int, denominator: int) -> float | None:
 
 def _shot_key(event: ShotEditEvent) -> tuple[str, str | int]:
     """Build a stable project/shot key for grouping edit events."""
+    # 优先用 shot_id 定位镜头；缺失时退回 project+镜头序号
     if event.shot_id is not None:
         return event.project_id, event.shot_id
     return event.project_id, f"index:{event.shot_index}"
@@ -72,9 +73,11 @@ def build_quality_dashboard(
     now_utc = _as_utc(now) or datetime.now(timezone.utc)
     days = max(1, int(days))
     end_date = now_utc.date()
+    # 统计窗口：今天为终点向前推 days 天（含首尾），cutoff 为窗口首日零点
     start_date = end_date - timedelta(days=days - 1)
     cutoff = datetime.combine(start_date, time.min, tzinfo=timezone.utc)
 
+    # 粗筛窗口内数据：编辑事件、完成的分析任务，以及二者涉及或新建的项目
     events = db.scalars(
         select(ShotEditEvent).where(ShotEditEvent.created_at >= cutoff)
     ).all()
@@ -89,6 +92,7 @@ def build_quality_dashboard(
         .where(or_(Project.created_at >= cutoff, Project.id.in_(active_ids)))
     ).all()
 
+    # 时区归一后二次过滤，确定窗口内活跃项目（新建/有编辑/有完成分析，三选一）
     active_project_ids: set[str] = set()
     for project in projects:
         created_at = _as_utc(project.created_at)
@@ -112,6 +116,7 @@ def build_quality_dashboard(
             completed_jobs.append(job)
 
     scoped_projects = [project for project in projects if project.id in active_project_ids]
+    # 活跃项目的镜头数按项目分组一次查清，total_shots 作为各比率的分母
     shot_counts = {
         project_id: int(count)
         for project_id, count in db.execute(
@@ -126,6 +131,7 @@ def build_quality_dashboard(
     edited_shot_keys = {_shot_key(event) for event in recent_events}
     origin_events = [event for event in recent_events if _has_field(event, "origin")]
     origin_shot_keys = {_shot_key(event) for event in origin_events}
+    # 来源准确率 = 1 - 来源被修正的镜头数 / 总镜头数（修正越多准确率越低）
     origin_accuracy = (
         1.0 - len(origin_shot_keys) / total_shots
         if total_shots > 0 and recent_events
@@ -134,12 +140,14 @@ def build_quality_dashboard(
 
     field_counts: Counter[str] = Counter()
     field_shot_keys: dict[str, set[tuple[str, str | int]]] = defaultdict(set)
+    # 按字段聚合：field_counts 计修正事件次数，field_shot_keys 计去重后的受影响镜头
     for event in recent_events:
         key = _shot_key(event)
         for field in (event.changes or {}):
             field_counts[field] += 1
             field_shot_keys[field].add(key)
 
+    # 字段列表按事件次数降序；修正率分母统一为窗口内活跃项目的镜头总数
     fields = [
         {
             "field": field,
@@ -154,11 +162,13 @@ def build_quality_dashboard(
     durations: list[float] = []
     total_tokens = 0
     total_calls = 0
+    # 遍历已完成的分析任务，累计耗时样本与 token 消耗
     for job in completed_jobs:
         created_at = _as_utc(job.created_at)
         updated_at = _as_utc(job.updated_at)
         if created_at is not None and updated_at is not None:
             duration = (updated_at - created_at).total_seconds()
+            # 只采纳 0–7200 秒（2 小时）内的耗时，过滤时钟异常样本
             if 0 <= duration <= 7200:
                 durations.append(duration)
         metrics = job.metrics or {}
@@ -171,6 +181,7 @@ def build_quality_dashboard(
     edited_by_project: dict[str, set[tuple[str, str | int]]] = defaultdict(set)
     origin_by_project: Counter[str] = Counter()
     last_edit_by_project: dict[str, datetime] = {}
+    # 按项目聚合：编辑事件数、编辑镜头数、来源修正数、最近编辑时间
     for event in recent_events:
         edited_by_project[event.project_id].add(_shot_key(event))
         if _has_field(event, "origin"):
@@ -182,6 +193,7 @@ def build_quality_dashboard(
                 last_edit_by_project[event.project_id] = created_at
 
     project_rows = []
+    # 项目榜取编辑事件最多的前 10 个；事件数相同则创建时间新者优先
     for project in sorted(
         scoped_projects,
         key=lambda item: (
@@ -205,6 +217,7 @@ def build_quality_dashboard(
         )
 
     trend_buckets: dict[str, dict] = {}
+    # 窗口内每天初始化一个桶（无活动的天也占位，保证趋势连续）
     for offset in range(days):
         day = start_date + timedelta(days=offset)
         key = day.isoformat()
@@ -215,6 +228,7 @@ def build_quality_dashboard(
             "origin_corrections": 0,
             "edited_shots": set(),
         }
+    # 编辑事件按发生日期归桶：事件数、字段修正数、来源修正数、去重编辑镜头
     for event in recent_events:
         created_at = _as_utc(event.created_at)
         if created_at is None:
@@ -230,6 +244,7 @@ def build_quality_dashboard(
         bucket["edited_shots"].add(_shot_key(event))
 
     trend = []
+    # 输出前把桶内 edited_shots 集合转为数量
     for bucket in trend_buckets.values():
         trend.append(
             {
@@ -244,17 +259,20 @@ def build_quality_dashboard(
         suggestions.append("当前时间窗口内没有分析或编辑活动，先上传视频并修正几个镜头。")
     if recent_events:
         origin_rate = _ratio(len(origin_shot_keys), total_shots)
+        # 来源修正率 ≥15% 时提示检查证据提取
         if origin_rate is not None and origin_rate >= 0.15:
             suggestions.append(
                 f"来源判定修正涉及 {origin_rate:.0%} 的镜头，建议检查实拍/AI 证据提取，"
                 "并在界面上强化低置信度提示。"
             )
+        # 除来源外修正率最高的字段 ≥20% 时提示补充判定依据
         top_field = next((item for item in fields if item["field"] != "origin"), None)
         if top_field and top_field["rate"] is not None and top_field["rate"] >= 0.2:
             suggestions.append(
                 f"{top_field['label']}修正率较高（{top_field['rate']:.0%}），"
                 "建议在提示词中补充该项的判定依据和示例。"
             )
+    # 平均耗时超过 120 秒提示检查抽帧与并发配置
     if average_processing_seconds is not None and average_processing_seconds > 120:
         suggestions.append(
             f"平均分析耗时 {average_processing_seconds:.1f} 秒，建议检查关键帧抽取和模型并发配置。"
@@ -265,6 +283,7 @@ def build_quality_dashboard(
         )
     if total_shots and total_shots < 10:
         suggestions.append("当前样本量较小，来源准确率和字段趋势仅作为方向参考。")
+    # 固定追加免责声明：指标源于人工修正事件，不等于模型真实准确率
     suggestions.append("指标来自人工修正事件，不等同于模型真实准确率或法律意义上的检测结论。")
 
     return {

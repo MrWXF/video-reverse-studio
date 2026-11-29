@@ -29,8 +29,10 @@ def _priced_amount(
     """Apply configured per-million-token prices, or return ``None`` when unpriced."""
     input_price = float(settings.llm_input_price_per_million or 0)
     output_price = float(settings.llm_output_price_per_million or 0)
+    # 两侧单价都未配置时返回 None，表示"无法估价"而非 0 元
     if input_price <= 0 and output_price <= 0:
         return None
+    # 金额 = tokens / 1e6 * 单价，输入输出分开计价后求和，保留 6 位小数
     return round(
         prompt_tokens / 1_000_000 * input_price
         + completion_tokens / 1_000_000 * output_price,
@@ -41,6 +43,7 @@ def _priced_amount(
 def estimate_usage(metrics: dict | None, settings: Settings) -> dict:
     """Return token totals and an optional, clearly labelled cost estimate."""
     metrics = metrics or {}
+    # 从网关记录的 metrics 提取用量，异常值一律按 0 处理
     calls = _as_int(metrics.get("calls"))
     prompt_tokens = _as_int(metrics.get("prompt_tokens"))
     completion_tokens = _as_int(metrics.get("completion_tokens"))
@@ -80,6 +83,7 @@ def estimate_project_cost(
     per-million prices. ASR and real video-generation charges are excluded.
     """
 
+    # 读取估算假设并做下限保护（时长 ≥0.1s、镜头 ≥1、单镜 ≥0.5s 等）
     duration = max(0.1, float(video_duration or 0))
     max_shots = max(1, int(settings.max_shots or 1))
     seconds_per_shot = max(0.5, float(settings.cost_estimate_seconds_per_shot or 3.5))
@@ -88,13 +92,16 @@ def estimate_project_cost(
         0, int(settings.cost_estimate_completion_tokens_per_shot or 0)
     )
 
+    # 用户未给镜头数时按"时长 / 单镜秒数"向上取整推算（heuristic）
     if estimated_shots is None:
         requested_shots = max(1, math.ceil(duration / seconds_per_shot))
         shot_count_source = "heuristic"
     else:
         requested_shots = max(1, int(estimated_shots))
         shot_count_source = "manual"
+    # 实际估算镜头数受 MAX_SHOTS 上限约束
     shots = min(max_shots, requested_shots)
+    # 模型假设：每个镜头一次视觉调用，token = 单镜头均值 × 镜头数
     prompt_tokens = shots * prompt_per_shot
     completion_tokens = shots * completion_per_shot
 
@@ -108,6 +115,7 @@ def estimate_project_cost(
     )
     priced = bool(usage["priced"])
     vision_cost = usage["estimated_cost"]
+    # 未单独建模文本模型费用：已定价时计 0，未定价时保持 None
     text_cost = 0.0 if vision_cost is not None else None
     total_cost = vision_cost
     provider = (settings.llm_provider or "mock").strip().lower()
@@ -126,6 +134,7 @@ def estimate_project_cost(
         suggestions.append(
             f"请求的 {requested_shots} 镜已按 MAX_SHOTS={max_shots} 上限估算。"
         )
+    # 超过 12 镜时提示收紧 MAX_SHOTS 到 12 可节省的 token 比例
     if shots > 12:
         target = 12
         saved = 1 - target / shots
@@ -133,6 +142,7 @@ def estimate_project_cost(
             f"当前按 {shots} 镜估算；将 MAX_SHOTS 调整到 {target} "
             f"可减少约 {saved:.0%} 的视觉分析 token。"
         )
+    # 超过 90 秒的长视频建议先试跑核心片段；ASR 与视频生成费用均不在本估算内
     if duration > 90:
         suggestions.append("视频较长，建议先用核心片段试跑，确认拆镜和风格后再分析全片。")
     if (settings.asr_provider or "none").strip().lower() not in ("", "none"):

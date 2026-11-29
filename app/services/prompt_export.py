@@ -8,6 +8,7 @@ from ..config import PROJECT_ROOT
 from ..schemas import PromptPlan
 
 _TEMPLATE_DIR = PROJECT_ROOT / "app" / "templates"
+# Jinja 环境：自动转义 + 去除块标签产生的多余空白，与配方导出共用同一套配置
 _env = Environment(
     loader=FileSystemLoader(str(_TEMPLATE_DIR)),
     autoescape=select_autoescape(["html", "xml"]),
@@ -24,4 +25,5 @@ def render_prompt_markdown(plan: PromptPlan) -> str:
 
 def render_prompt_json(plan: PromptPlan) -> str:
     """Serialize a prompt plan as indented UTF-8 JSON."""
+    # mode="json" 确保生成时间等类型转为可序列化的字符串
     return json.dumps(plan.model_dump(mode="json"), ensure_ascii=False, indent=2)

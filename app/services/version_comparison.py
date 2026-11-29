@@ -85,6 +85,7 @@ def _top_level_changes(
 ) -> list[dict]:
     """Return changed top-level fields with labels and both values."""
     excluded = excluded or set()
+    # 取两侧字段并集（排除指定字段）后按名称排序，只保留取值不同的项
     keys = sorted((set(left) | set(right)) - excluded)
     return [
         {
@@ -100,6 +101,7 @@ def _top_level_changes(
 
 def _field_diffs(left: dict, right: dict) -> list[dict]:
     """Return changed shot fields in the canonical comparison order."""
+    # 按 SHOT_FIELD_LABELS 的固定顺序输出有差异的字段
     return [
         {
             "field": field,
@@ -117,12 +119,14 @@ def build_version_comparison(
     right_version: PromptVersion,
 ) -> dict:
     """Compare two validated snapshots by plan, entity, and shot-level changes."""
+    # 两侧快照先过 Schema 校验，任一无效即拒绝比较
     try:
         left_plan = PromptPlan.model_validate(left_version.plan_json or {})
         right_plan = PromptPlan.model_validate(right_version.plan_json or {})
     except Exception as exc:
         raise ValueError("版本快照结构无效，无法比较") from exc
 
+    # 以镜头编号为键建立两侧映射，编号并集排序后逐镜对齐
     left_shots = {
         shot.index: shot.model_dump(mode="json") for shot in left_plan.shots
     }
@@ -137,6 +141,7 @@ def build_version_comparison(
     for index in indexes:
         left = left_shots.get(index)
         right = right_shots.get(index)
+        # 判定镜头状态：仅右侧有 → 新增；仅左侧有 → 删除；字段有差异 → 修改
         if left is None:
             status = "added"
             added += 1
@@ -168,12 +173,14 @@ def build_version_comparison(
 
     left_plan_data = left_plan.model_dump(mode="json")
     right_plan_data = right_plan.model_dump(mode="json")
+    # 方案级对比：shots 由镜头级单独比，generated_at 属时间戳噪声，均排除
     plan_changes = _top_level_changes(
         left_plan_data,
         right_plan_data,
         PLAN_FIELD_LABELS,
         excluded={"shots", "generated_at"},
     )
+    # brief 对比排除 entity_bible（单独按实体圣经对比）
     brief_changes = _top_level_changes(
         left_version.brief_json or {},
         right_version.brief_json or {},
@@ -186,6 +193,7 @@ def build_version_comparison(
         ENTITY_FIELD_LABELS,
     )
     changed_shots = added + removed + modified
+    # 变更率分母取两侧镜头数较大值（至少 1），衡量方案整体改动幅度
     denominator = max(len(left_shots), len(right_shots), 1)
 
     return {
@@ -210,6 +218,7 @@ def build_version_comparison(
                 "label": SHOT_FIELD_LABELS.get(field, field),
                 "count": count,
             }
+            # 字段统计按次数降序，同次数按字段名排序
             for field, count in sorted(
                 field_totals.items(), key=lambda item: (-item[1], item[0])
             )

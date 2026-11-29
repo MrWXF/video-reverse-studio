@@ -40,12 +40,14 @@ def project_cost(project_id: str, db: Session = Depends(get_db)) -> dict:
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 取该项目最新一次分析任务（创建时间倒序第一条）
     job = db.scalar(
         select(Job)
         .where(Job.project_id == project_id)
         .order_by(Job.created_at.desc())
         .limit(1)
     )
+    # 无任务或任务未记录指标时按空指标计价
     metrics = (job.metrics if job else {}) or {}
     settings: Settings = get_settings()
     return {
@@ -101,6 +103,7 @@ def quality_dashboard(
     db: Session = Depends(get_db),
 ) -> dict:
     """Aggregate edit rates, correction fields, latency, and spend for a time window."""
+    # days 为聚合时间窗口（7~90 天，默认 30），聚合逻辑在服务层完成
     return quality.build_quality_dashboard(db, days=days)
 
 
@@ -113,12 +116,14 @@ def list_edit_events(
     """List manual and timeline edit events for one project, newest-first."""
     if db.get(Project, project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 按创建时间倒序，id 作次序键保证同一秒内事件顺序稳定；limit 截断返回条数
     events = db.scalars(
         select(ShotEditEvent)
         .where(ShotEditEvent.project_id == project_id)
         .order_by(ShotEditEvent.created_at.desc(), ShotEditEvent.id.desc())
         .limit(limit)
     ).all()
+    # 展平为前端字典，changes 为字段级修改差异
     return [
         {
             "id": event.id,
@@ -145,6 +150,7 @@ def save_shot_template(
     db: Session = Depends(get_db),
 ) -> dict:
     """Create a reusable shot template from an existing analyzed shot."""
+    # 镜头必须属于该项目，防止跨项目保存
     shot = db.scalar(
         select(Shot).where(
             Shot.id == shot_id,
@@ -153,9 +159,11 @@ def save_shot_template(
     )
     if shot is None:
         raise HTTPException(status_code=404, detail="镜头不存在")
+    # 由镜头分析结果加用户填写的元数据构建模板行并入库
     template = template_service.template_from_shot(shot, payload)
     db.add(template)
     db.commit()
+    # 提交后重取，拿回数据库端生成的默认字段
     db.refresh(template)
     return template_service.template_payload(template)
 
@@ -169,11 +177,14 @@ def list_shot_templates(
     db: Session = Depends(get_db),
 ) -> list[dict]:
     """Search templates by category, all requested tags, and free-text fields."""
+    # 模板量级有限：最多取最近 1000 条，筛选在内存中完成
     templates = db.scalars(
         select(ShotTemplate).order_by(ShotTemplate.created_at.desc()).limit(1000)
     ).all()
+    # 检索条件统一 casefold，搜索与筛选均不区分大小写
     query = search.strip().casefold()
     selected_category = category.strip().casefold()
+    # tags 参数支持逗号分隔多值：拆分、去空白、归一化去重
     raw_tags = [
         item.strip()
         for value in (tags or [])
@@ -185,13 +196,16 @@ def list_shot_templates(
     }
     result: list[dict] = []
     for template in templates:
+        # 类别不匹配则跳过
         if selected_category and template.category.casefold() != selected_category:
             continue
         template_tags = {
             str(tag).strip().casefold() for tag in (template.tags or []) if str(tag).strip()
         }
+        # 标签为 AND 语义：须包含所选的全部标签
         if selected_tags and not selected_tags.issubset(template_tags):
             continue
+        # 关键词在全部文本字段拼接后做包含匹配
         if query:
             haystack = " ".join(
                 [
@@ -211,6 +225,7 @@ def list_shot_templates(
             if query not in haystack:
                 continue
         result.append(template_service.template_payload(template))
+        # 收满 limit 条即提前退出，避免无谓遍历
         if len(result) >= limit:
             break
     return result
@@ -219,6 +234,7 @@ def list_shot_templates(
 @router.get("/api/shot-templates/facets")
 def shot_template_facets(db: Session = Depends(get_db)) -> dict:
     """Return template counts grouped by category and tag for filter controls."""
+    # 全量读出后内存聚合：类别缺失归入“自定义”，空白标签忽略
     templates = db.scalars(select(ShotTemplate)).all()
     categories: Counter[str] = Counter()
     tags: Counter[str] = Counter()
@@ -228,6 +244,7 @@ def shot_template_facets(db: Session = Depends(get_db)) -> dict:
             normalized = str(tag).strip()
             if normalized:
                 tags[normalized] += 1
+    # 分面排序：数量降序，同数量按名称不区分大小写升序
     return {
         "total": len(templates),
         "categories": [
@@ -274,9 +291,12 @@ def apply_shot_template(
     template = db.get(ShotTemplate, payload.template_id)
     if template is None:
         raise HTTPException(status_code=404, detail="模板不存在")
+    # 只应用用户在 payload 中勾选的字段，返回需要展示给用户的冲突警告
     warnings = template_service.apply_template(plan, template, payload)
+    # 警告与方案已有警告合并去重后写入方案
     plan.warnings = list(dict.fromkeys([*(plan.warnings or []), *warnings]))
     project.plan_json = plan.model_dump(mode="json")
+    # 模板应用也生成版本快照（来源 template_apply），与本次提交一并落库
     prompt_versions.create_prompt_version(db, project, "template_apply")
     db.commit()
     db.refresh(project)

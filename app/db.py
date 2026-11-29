@@ -10,8 +10,12 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from .config import get_settings
 
 settings = get_settings()
+# SQLite 默认禁止跨线程复用连接，需关闭校验以适配 FastAPI 的线程池；其他数据库无此参数
 connect_args = {"check_same_thread": False} if settings.db_url.startswith("sqlite") else {}
+# pool_pre_ping：借出连接前先探活，自动丢弃失效连接（如数据库重启后）
 engine = create_engine(settings.db_url, connect_args=connect_args, pool_pre_ping=True)
+# autoflush=False 避免隐式刷新打断调用节奏；expire_on_commit=False 让提交后对象仍可读，
+# 响应序列化无需回库刷新属性
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -22,6 +26,7 @@ if settings.db_url.startswith("sqlite"):
         """Enable SQLite foreign-key enforcement on every new connection."""
         cursor = dbapi_connection.cursor()
         try:
+            # SQLite 默认不启用外键约束，必须逐连接显式打开
             cursor.execute("PRAGMA foreign_keys=ON")
         finally:
             cursor.close()
@@ -35,8 +40,10 @@ class Base(DeclarativeBase):
 
 def init_db() -> None:
     """Create missing tables and apply lightweight SQLite migrations on startup."""
+    # 导入 models 触发所有表类注册进 Base.metadata
     from . import models  # noqa: F401
 
+    # 先按当前模型建缺失的表，再对 SQLite 执行补丁式迁移
     Base.metadata.create_all(bind=engine)
     if engine.dialect.name == "sqlite":
         _apply_sqlite_migrations()
@@ -50,8 +57,10 @@ def _ensure_sqlite_columns(target_engine=None) -> None:
     """
     target_engine = target_engine or engine
     table = "prompt_projects"
+    # 表不存在说明是全新库，create_all 已按最新结构建表，无需补列
     if table not in inspect(target_engine).get_table_names():
         return
+    # 收集现有列名，只补齐缺失的列（幂等：已存在的跳过）
     columns = {column["name"] for column in inspect(target_engine).get_columns(table)}
     additions = {
         "source_project_id": "VARCHAR(36)",
@@ -82,6 +91,7 @@ def _ensure_prompt_project_foreign_key(target_engine=None) -> None:
         return
     existing_columns = {column["name"] for column in inspector.get_columns(table_name)}
     foreign_keys = inspector.get_foreign_keys(table_name)
+    # 已存在指向 projects 的 source_project_id 外键则无需重建
     if any(
         fk.get("constrained_columns") == ["source_project_id"]
         and fk.get("referred_table") == "projects"
@@ -99,24 +109,32 @@ def _ensure_prompt_project_foreign_key(target_engine=None) -> None:
         "entity_bible_json",
     }
     required_columns = {column.name for column in table.columns} - reference_columns
+    # 老旧残缺表（缺当前模型的核心列）无法安全迁移，直接跳过
     if not required_columns <= existing_columns:
         return
 
+    # SQLite 不能用 ALTER TABLE 加外键，只能整表重建：
+    # 建影子表 -> 拷数据 -> 删旧表 -> 改名 -> 重建索引
     rebuild_name = "prompt_projects__fk_rebuild"
     create_sql = str(CreateTable(table).compile(dialect=target_engine.dialect)).strip()
+    # 把建表语句的目标表名替换为影子表名
     create_sql = create_sql.replace(
         f"CREATE TABLE {table.name}", f"CREATE TABLE {rebuild_name}", 1
     )
+    # 只拷贝新旧表共有的列，容忍迁移中途的结构差异
     copy_columns = [column.name for column in table.columns if column.name in existing_columns]
     column_list = ", ".join(copy_columns)
 
     with target_engine.connect() as connection:
+        # 先关外键约束才能 DROP 旧表；结束（含异常）后必须恢复
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.commit()
         try:
             with connection.begin():
+                # 清掉可能残留的半成品影子表
                 connection.exec_driver_sql(f"DROP TABLE IF EXISTS {rebuild_name}")
                 connection.exec_driver_sql(create_sql)
+                # 搬运全部存量数据
                 connection.exec_driver_sql(
                     f"INSERT INTO {rebuild_name} ({column_list}) "
                     f"SELECT {column_list} FROM {table_name}"
@@ -125,6 +143,7 @@ def _ensure_prompt_project_foreign_key(target_engine=None) -> None:
                 connection.exec_driver_sql(
                     f"ALTER TABLE {rebuild_name} RENAME TO {table_name}"
                 )
+                # 表重建会连带丢失索引，此处按模型定义补回
                 for index in table.indexes:
                     connection.exec_driver_sql(
                         str(CreateIndex(index).compile(dialect=target_engine.dialect))
@@ -143,6 +162,7 @@ class _Migration:
     apply: Callable[[object], None]
 
 
+# 按版本号顺序执行的迁移清单；新增迁移时追加到元组末尾
 _SQLITE_MIGRATIONS = (
     _Migration(1, "add_prompt_reference_columns", _ensure_sqlite_columns),
     _Migration(2, "enforce_prompt_source_foreign_key", _ensure_prompt_project_foreign_key),
@@ -153,6 +173,7 @@ def _apply_sqlite_migrations(target_engine=None) -> list[int]:
     """Apply pending SQLite migrations once and record their versions."""
     target_engine = target_engine or engine
     with target_engine.begin() as connection:
+        # 迁移账本表：记录已应用的版本号，实现"只跑一次"
         connection.execute(
             text(
                 """
@@ -165,16 +186,19 @@ def _apply_sqlite_migrations(target_engine=None) -> list[int]:
             )
         )
     with target_engine.connect() as connection:
+        # 读取已应用版本集合
         applied = {
             int(row[0])
             for row in connection.execute(text("SELECT version FROM schema_migrations"))
         }
 
     newly_applied: list[int] = []
+    # 逐条执行未应用的迁移并登记版本号
     for migration in _SQLITE_MIGRATIONS:
         if migration.version in applied:
             continue
         migration.apply(target_engine)
+        # INSERT OR IGNORE 防止并发场景下重复登记
         with target_engine.begin() as connection:
             connection.execute(
                 text(
@@ -189,6 +213,8 @@ def _apply_sqlite_migrations(target_engine=None) -> list[int]:
 
 def get_db() -> Generator[Session, None, None]:
     """Yield one request-scoped session and always close it afterwards."""
+    # 供 FastAPI Depends 注入：每请求一个会话；
+    # 这里只负责关闭，提交/回滚由路由层的会话边界决定
     db = SessionLocal()
     try:
         yield db

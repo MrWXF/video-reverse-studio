@@ -46,11 +46,14 @@ ALLOWED_SUFFIXES = uploads.VIDEO_SUFFIXES
 
 def _project_media_path(project_id: str, stored_path: str, settings: Settings) -> Path:
     """Resolve a stored path and reject files outside the project's media directory."""
+    # 项目媒体根目录，解析为绝对路径便于后续前缀比对
     root = pipeline.project_dir(project_id, settings).resolve()
     path = Path(stored_path)
+    # 相对路径则拼接到数据目录下再解析
     if not path.is_absolute():
         path = settings.data_dir / path
     path = path.resolve()
+    # 必须位于项目目录内且真实存在，防止路径穿越读到任意文件
     if root not in path.parents or not path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
     return path
@@ -60,16 +63,19 @@ def _project_media_path(project_id: str, stored_path: str, settings: Settings) -
 def healthz(db: Session = Depends(get_db)) -> dict:
     """Return service readiness, provider configuration, media tools, and job capacity."""
     settings = get_settings()
+    # 数据库探活：失败不让接口崩溃，降级为返回诊断信息
     try:
         db.execute(text("SELECT 1"))
         database_ok = True
     except Exception:
         database_ok = False
+    # mock 提供方或未配置 API Key 时走 mock 分析，否则走真实 LLM
     analysis_mode = (
         "mock"
         if settings.llm_provider.lower() == "mock" or not settings.llm_api_key
         else "live"
     )
+    # 汇总诊断：LLM/鉴权配置、ffmpeg 工具可用性、并发与队列积压
     payload = {
         "status": "ok" if database_ok else "error",
         "llm_provider": settings.llm_provider,
@@ -86,6 +92,7 @@ def healthz(db: Session = Depends(get_db)) -> dict:
         "active_jobs_by_kind": capacity.active_by_kind(),
         "queue": task_queue.pending_counts(),
     }
+    # 数据库不可用时以 503 返回诊断，便于探活/负载均衡摘除实例
     if not database_ok:
         return JSONResponse(status_code=503, content=payload)
     return payload
@@ -115,37 +122,46 @@ def create_project(
 ) -> dict:
     """Validate and persist an upload, then queue the full analysis pipeline."""
     settings = get_settings()
+    # 规范化文件名并校验扩展名白名单，不合法直接 400
     original_name = uploads.safe_filename(file.filename or "")
     suffix = Path(original_name).suffix.lower()
     if suffix not in ALLOWED_SUFFIXES:
         raise HTTPException(
             status_code=400, detail=f"不支持的视频格式：{suffix or '未知'}"
         )
+    # 预占一个分析并发槽位，达到 max_active_jobs 上限则拒绝（503）
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
 
     handed_off = False
     try:
+        # 生成项目 ID 并创建专属目录，源文件固定存为 source.<扩展名>
         project_id = str(uuid.uuid4())
         root = settings.data_dir / "projects" / project_id
         root.mkdir(parents=True, exist_ok=True)
         target = root / f"source{suffix}"
+        # 上传大小上限：MB 配置换算为字节
         limit = settings.max_upload_mb * 1024 * 1024
+        # 流式落盘并校验文件头（魔数），拦截伪造扩展名的非法文件
         try:
             uploads.save_validated_upload(file, target, limit)
+        # 超过大小限制 → 413，并清理已创建的项目目录
         except uploads.UploadTooLargeError as exc:
             shutil.rmtree(root, ignore_errors=True)
             raise HTTPException(
                 status_code=413,
                 detail=f"文件超过 {settings.max_upload_mb}MB 限制",
             ) from exc
+        # 内容校验失败 → 400，同样清理目录避免残留
         except uploads.UploadValidationError as exc:
             shutil.rmtree(root, ignore_errors=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # 其余未知异常原样抛出，但先清理目录
         except Exception:
             shutil.rmtree(root, ignore_errors=True)
             raise
 
+        # 标题清洗后缺省取上传文件名（去扩展名）；项目与任务初始状态均为 queued
         project = Project(
             id=project_id,
             title=uploads.clean_text(
@@ -159,8 +175,10 @@ def create_project(
         job = Job(
             id=str(uuid.uuid4()), project_id=project_id, status="queued", step="queued"
         )
+        # 先持久化记录再投递队列，保证后台 worker 能读到任务
         db.add_all([project, job])
         db.commit()
+        # 写入持久化任务表并绑定请求 ID，便于日志追踪
         task = task_queue.enqueue(
             db,
             "analysis",
@@ -168,10 +186,12 @@ def create_project(
             payload={"project_id": project_id},
             request_id=current_request_id(),
         )
+        # 调度后台 worker 在响应返回后立即执行
         task_queue.schedule(background, db, task)
         handed_off = True
         return {"project_id": project_id, "job_id": job.id, "status": "queued"}
     finally:
+        # 投递失败或中途异常时归还预占的并发槽位
         if not handed_off:
             capacity.release_job("analysis")
 
@@ -179,6 +199,7 @@ def create_project(
 @router.get("/api/projects")
 def list_projects(db: Session = Depends(get_db)) -> list[dict]:
     """List projects newest-first with their latest job summary and shot data."""
+    # 关联子查询：每个项目最新一条任务的 ID
     latest_job_id = (
         select(Job.id)
         .where(Job.project_id == Project.id)
@@ -187,12 +208,14 @@ def list_projects(db: Session = Depends(get_db)) -> list[dict]:
         .correlate(Project)
         .scalar_subquery()
     )
+    # 关联子查询：每个项目的镜头总数
     shot_count = (
         select(func.count(Shot.id))
         .where(Shot.project_id == Project.id)
         .correlate(Project)
         .scalar_subquery()
     )
+    # 一次查询取回项目与两项统计列，按创建时间倒序
     rows = db.execute(
         select(
             Project,
@@ -201,11 +224,13 @@ def list_projects(db: Session = Depends(get_db)) -> list[dict]:
         )
         .order_by(Project.created_at.desc())
     ).all()
+    # 收集任务 ID 做一次 IN 批量查询，避免逐项目 N+1
     job_ids = [job_id for _, job_id, _ in rows if job_id]
     jobs = {
         job.id: job
         for job in db.scalars(select(Job).where(Job.id.in_(job_ids))).all()
     } if job_ids else {}
+    # 组装列表摘要：项目信息 + 最新任务状态 + 镜头数
     payload: list[dict] = []
     for project, job_id, count in rows:
         job = jobs.get(job_id)
@@ -223,6 +248,7 @@ def list_projects(db: Session = Depends(get_db)) -> list[dict]:
 @router.get("/api/projects/{project_id}")
 def get_project(project_id: str, db: Session = Depends(get_db)) -> dict:
     """Return a project, its shots, and prompt projects linked to this analysis."""
+    # 预加载镜头关系，避免序列化时逐条懒加载
     project = db.scalar(
         select(Project)
         .options(selectinload(Project.shots))
@@ -230,6 +256,7 @@ def get_project(project_id: str, db: Session = Depends(get_db)) -> dict:
     )
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 取最新一条任务用于展示当前进度
     job = db.scalar(
         select(Job)
         .where(Job.project_id == project_id)
@@ -242,6 +269,7 @@ def get_project(project_id: str, db: Session = Depends(get_db)) -> dict:
         include_shots=True,
         timeline_min_shot_seconds=get_settings().min_shot_seconds,
     )
+    # 附带由该项目派生的提示词项目摘要（倒序）
     prompt_projects = db.scalars(
         select(PromptProject)
         .where(PromptProject.source_project_id == project_id)
@@ -269,17 +297,22 @@ def get_reference_context(project_id: str, db: Session = Depends(get_db)) -> dic
     )
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 仅分析完成且已有镜头的项目能提供参考上下文，否则 409
     if project.status != "done" or not project.shots:
         raise HTTPException(status_code=409, detail="项目尚未完成分析")
+    # 构建可复用的逆向参考上下文，从中取出“复刻配方”
     context = build_reference_context(project)
     recipe = context.recipe
     return {
         "reference": context.model_dump(mode="json"),
+        # suggested：由配方推导新提示词方案的默认参数
         "suggested": {
             "title": f"{recipe.title} · 新方案",
             "duration_s": round(recipe.duration, 1),
             "aspect_ratio": aspect_ratio_for(recipe.width, recipe.height),
+            # 建议镜头数夹在 1~8 之间，避免方案过长
             "shot_count": min(max(len(recipe.shots), 1), 8),
+            # 取第一个标注了视觉风格的镜头作为默认风格
             "style": next(
                 (shot.visual_style for shot in recipe.shots if shot.visual_style), ""
             ),
@@ -298,6 +331,7 @@ def get_project_video(
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 校验源文件位于项目媒体目录内，再交给支持 Range 的响应（浏览器拖动进度条）
     path = _project_media_path(project_id, project.source_path, get_settings())
     return range_file_response(path, request)
 
@@ -313,6 +347,7 @@ def get_shot_keyframe(
     shot = db.scalar(
         select(Shot).where(Shot.id == shot_id, Shot.project_id == project_id)
     )
+    # 镜头必须存在且已抽出关键帧（否则 404）
     if shot is None or not shot.keyframe_path:
         raise HTTPException(status_code=404, detail="文件不存在")
     path = _project_media_path(project_id, shot.keyframe_path, get_settings())
@@ -338,32 +373,39 @@ def update_shot_analysis(
     )
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 分析进行中禁止编辑（409），避免与流水线写入冲突
     if project.status in {"queued", "running"}:
         raise HTTPException(status_code=409, detail="项目正在分析，暂时不能编辑")
     shot = next((item for item in project.shots if item.id == shot_id), None)
     if shot is None:
         raise HTTPException(status_code=404, detail="镜头不存在")
 
+    # 只取请求显式传入的字段；台词单独拆出（存于镜头列而非 analysis JSON）
     changes = update.model_dump(exclude_unset=True)
     transcript = changes.pop("transcript", None)
+    # 旧值与新值合并生成更新后的 analysis，保留前后快照供差异比对
     before = ShotAnalysis.model_validate(shot.analysis or {}).model_dump(mode="json")
     analysis = ShotAnalysis.model_validate({**before, **changes})
     after = analysis.model_dump(mode="json")
+    # 逐字段比对，只记录真正发生变化的 before/after
     changed_fields = {
         field: {"before": before.get(field), "after": after.get(field)}
         for field in changes
         if before.get(field) != after.get(field)
     }
+    # 台词变化也纳入变更集
     if transcript is not None and shot.transcript != transcript:
         changed_fields["transcript"] = {
             "before": shot.transcript,
             "after": transcript,
         }
+    # 回写 analysis JSON、派生列（origin/confidence）与台词
     shot.analysis = after
     shot.origin = analysis.origin
     shot.confidence = analysis.confidence
     if transcript is not None:
         shot.transcript = transcript
+    # 有实际变更时留存手动编辑审计事件，供追溯
     if changed_fields:
         db.add(
             ShotEditEvent(
@@ -374,8 +416,10 @@ def update_shot_analysis(
                 changes=changed_fields,
             )
         )
+    # 编辑生效后项目回到 done 状态；先提交数据库再重建派生配方
     project.status = "done"
     db.commit()
+    # 配方重建放在事务提交之后，失败不影响已保存的编辑
     rebuild_project_recipe(project, get_settings())
     return shot_payload(shot)
 
@@ -413,6 +457,7 @@ def _queue_timeline_task(
 
 def _timeline_error(exc: timeline.TimelineError) -> HTTPException:
     """Map timeline domain errors to their public HTTP status codes."""
+    # 具体映射：不存在 404 / 状态冲突 409 / 并发已满 503 / 其余视为参数问题 422
     if isinstance(exc, timeline.TimelineNotFoundError):
         status_code = 404
     elif isinstance(exc, timeline.TimelineConflictError):
@@ -452,10 +497,12 @@ def update_timeline_boundary(
     """
     project = _timeline_project(db, project_id)
     settings = get_settings()
+    # 预占一个分析并发槽位，满则 503
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
     handed_off = False
     try:
+        # 服务层校验边界并提交时间线变更（capacity_reserved 表示槽位已在路由层预占）
         mutation = timeline.update_boundary(
             db,
             project,
@@ -464,12 +511,15 @@ def update_timeline_boundary(
             settings,
             capacity_reserved=True,
         )
+        # 投递持久化任务并调度后台对受影响镜头重分析
         _queue_timeline_task(background, db, project_id, mutation)
         handed_off = True
     except timeline.TimelineError as exc:
+        # 领域错误：回滚本次事务并映射为对应 HTTP 状态码
         db.rollback()
         raise _timeline_error(exc) from exc
     finally:
+        # 未移交成功则释放槽位
         if not handed_off:
             capacity.release_job("analysis")
     return _timeline_response(mutation)
@@ -490,10 +540,12 @@ def split_timeline_shot(
     """Split one shot at a validated timestamp and queue targeted re-analysis."""
     project = _timeline_project(db, project_id)
     settings = get_settings()
+    # 预占一个分析并发槽位，满则 503
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
     handed_off = False
     try:
+        # 服务层校验拆分点并提交时间线变更（capacity_reserved 表示槽位已在路由层预占）
         mutation = timeline.split_shot(
             db,
             project,
@@ -502,12 +554,15 @@ def split_timeline_shot(
             settings,
             capacity_reserved=True,
         )
+        # 投递持久化任务并调度后台重分析
         _queue_timeline_task(background, db, project_id, mutation)
         handed_off = True
     except timeline.TimelineError as exc:
+        # 领域错误：回滚本次事务并映射为对应 HTTP 状态码
         db.rollback()
         raise _timeline_error(exc) from exc
     finally:
+        # 未移交成功则释放槽位
         if not handed_off:
             capacity.release_job("analysis")
     return _timeline_response(mutation)
@@ -527,10 +582,12 @@ def merge_timeline_shots(
     """Merge two adjacent shots and queue re-analysis for the merged shot."""
     project = _timeline_project(db, project_id)
     settings = get_settings()
+    # 预占一个分析并发槽位，满则 503
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
     handed_off = False
     try:
+        # 服务层校验相邻性并提交合并（capacity_reserved 表示槽位已在路由层预占）
         mutation = timeline.merge_shots(
             db,
             project,
@@ -538,12 +595,15 @@ def merge_timeline_shots(
             settings,
             capacity_reserved=True,
         )
+        # 投递持久化任务并调度后台重分析
         _queue_timeline_task(background, db, project_id, mutation)
         handed_off = True
     except timeline.TimelineError as exc:
+        # 领域错误：回滚本次事务并映射为对应 HTTP 状态码
         db.rollback()
         raise _timeline_error(exc) from exc
     finally:
+        # 未移交成功则释放槽位
         if not handed_off:
             capacity.release_job("analysis")
     return _timeline_response(mutation)
@@ -563,10 +623,12 @@ def reanalyze_timeline_shot(
     """Queue keyframe extraction and analysis for one existing shot."""
     project = _timeline_project(db, project_id)
     settings = get_settings()
+    # 预占一个分析并发槽位，满则 503
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
     handed_off = False
     try:
+        # 服务层创建单镜头重分析任务并落库（capacity_reserved 表示槽位已在路由层预占）
         mutation = timeline.queue_reanalysis(
             db,
             project,
@@ -574,12 +636,15 @@ def reanalyze_timeline_shot(
             settings,
             capacity_reserved=True,
         )
+        # 投递持久化任务并调度后台重分析
         _queue_timeline_task(background, db, project_id, mutation)
         handed_off = True
     except timeline.TimelineError as exc:
+        # 领域错误：回滚本次事务并映射为对应 HTTP 状态码
         db.rollback()
         raise _timeline_error(exc) from exc
     finally:
+        # 未移交成功则释放槽位
         if not handed_off:
             capacity.release_job("analysis")
     return _timeline_response(mutation)
@@ -599,6 +664,7 @@ def reanalyze(
 ) -> dict:
     """Queue a full analysis when no project job is active and capacity is available."""
     settings = get_settings()
+    # 预占一个分析并发槽位，满则 503
     if not capacity.reserve("analysis", settings.max_active_jobs):
         raise HTTPException(status_code=503, detail="当前分析任务已达并发上限，请稍后重试")
     handed_off = False
@@ -606,6 +672,7 @@ def reanalyze(
         project = db.get(Project, project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="项目不存在")
+        # 已有排队/运行中的任务则拒绝（409），防止重复分析
         active = db.scalar(
             select(Job).where(
                 Job.project_id == project_id,
@@ -614,12 +681,15 @@ def reanalyze(
         )
         if active is not None:
             raise HTTPException(status_code=409, detail="该项目已有分析任务在进行")
+        # 新建 queued 任务并把项目状态拨回 queued
         job = Job(
             id=str(uuid.uuid4()), project_id=project_id, status="queued", step="queued"
         )
         project.status = "queued"
+        # 先提交记录再投递，保证后台 worker 能读到任务
         db.add(job)
         db.commit()
+        # 写入持久化任务（绑定请求 ID）并调度后台执行
         task = task_queue.enqueue(
             db,
             "analysis",
@@ -631,6 +701,7 @@ def reanalyze(
         handed_off = True
         return {"job_id": job.id, "status": "queued"}
     finally:
+        # 未移交成功则释放槽位
         if not handed_off:
             capacity.release_job("analysis")
 
@@ -645,8 +716,10 @@ def get_recipe(
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 配方产物固定存放在项目目录的 output/ 子目录
     output_dir = pipeline.project_dir(project_id, get_settings()) / "output"
 
+    # JSON 分支：返回 video.json 附件；分析未完成则没有产物（404）
     if format.lower() == "json":
         path = output_dir / "video.json"
         if not path.exists():
@@ -656,6 +729,7 @@ def get_recipe(
             headers={"Content-Disposition": f'attachment; filename="{project_id}.json"'},
         )
 
+    # 默认 Markdown 分支：返回 video.md 附件
     path = output_dir / "video.md"
     if not path.exists():
         raise HTTPException(status_code=404, detail="配方尚未生成")
@@ -678,8 +752,10 @@ def get_job(job_id: str, db: Session = Depends(get_db)) -> dict:
 @router.get("/api/jobs/{job_id}/events")
 def job_events(job_id: str, request: Request, db: Session = Depends(get_db)):
     """Stream job status changes as server-sent events."""
+    # 任务不存在直接 404，避免建立无效的长连接
     if db.get(Job, job_id) is None:
         raise HTTPException(status_code=404, detail="任务不存在")
+    # SSE 流式推送任务状态；禁用代理/服务器缓冲保证事件实时到达
     return StreamingResponse(
         sse.job_event_stream(request, job_id),
         media_type="text/event-stream",
@@ -697,6 +773,7 @@ def cancel_project(project_id: str, db: Session = Depends(get_db)) -> dict:
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 找最新一条排队/运行中的任务；没有可取消的任务则 409
     job = db.scalar(
         select(Job)
         .where(
@@ -708,12 +785,14 @@ def cancel_project(project_id: str, db: Session = Depends(get_db)) -> dict:
     )
     if job is None:
         raise HTTPException(status_code=409, detail="该项目没有可取消的任务")
+    # 任务与项目双写 cancelled 状态
     job.status = "cancelled"
     job.step = "cancelled"
     job.error = "用户已取消任务"
     job.updated_at = datetime.now(timezone.utc)
     project.status = "cancelled"
     db.commit()
+    # 同步取消持久化队列中尚未执行的 analysis / timeline 任务
     task_queue.cancel_for(db, "analysis", [job.id], "用户已取消任务")
     task_queue.cancel_for(db, "timeline", [job.id], "用户已取消任务")
     return {"project_id": project_id, "job_id": job.id, "status": "cancelled"}
@@ -729,6 +808,7 @@ def delete_project(project_id: str, db: Session = Depends(get_db)) -> dict:
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    # 找出该项目所有进行中的任务，准备级联取消
     active_jobs = list(
         db.scalars(
             select(Job).where(
@@ -737,24 +817,30 @@ def delete_project(project_id: str, db: Session = Depends(get_db)) -> dict:
             )
         ).all()
     )
+    # 逐个标记为已取消（原因：项目已删除）
     for job in active_jobs:
         job.status = "cancelled"
         job.step = "cancelled"
         job.error = "项目已删除"
         job.updated_at = datetime.now(timezone.utc)
     project.status = "cancelled"
+    # 解除派生提示词项目对源项目的引用，避免悬空外键
     db.execute(
         update(PromptProject)
         .where(PromptProject.source_project_id == project_id)
         .values(source_project_id=None)
     )
+    # 先提交取消与解引用，再清理队列和删除记录
     db.commit()
+    # 清掉持久化队列中残留的待执行任务
     task_queue.cancel_for(db, "analysis", [job.id for job in active_jobs], "项目已删除")
     task_queue.cancel_for(db, "timeline", [job.id for job in active_jobs], "项目已删除")
+    # 数据库记录删除成功后，才动文件系统
     db.delete(project)
     db.commit()
 
     settings = get_settings()
+    # 仅允许删除 projects 根目录之内的目录，防止误删任意路径
     root = pipeline.project_dir(project_id, settings).resolve()
     projects_root = (settings.data_dir / "projects").resolve()
     if root.exists() and projects_root in root.parents:

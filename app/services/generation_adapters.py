@@ -81,10 +81,12 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
 
     def generate(self, request: VideoGenerationRequest) -> GeneratedVideo:
         """Render a local MP4 placeholder, falling back to a static SVG on failure."""
+        # 空 Prompt 视为输入错误，直接拒绝
         if not request.prompt.strip():
             raise GenerationInputError(f"镜头 {request.shot_index} 没有可用的 Prompt")
         warnings = ["Mock 模式：生成的是本地占位素材，不代表真实视频模型效果。"]
         metadata = {"mode": "mock", "aspect_ratio": request.aspect_ratio}
+        # 优先用 ffmpeg 渲染 MP4 占位视频；任何失败都降级为静态 SVG 占位图
         try:
             ffmpeg = resolve_ffmpeg(self.settings.ffmpeg_bin)
             if not ffmpeg:
@@ -108,6 +110,7 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
 
     def _render_mp4(self, ffmpeg: str, request: VideoGenerationRequest) -> bytes:
         """Render a short synthetic MP4 test pattern with ffmpeg."""
+        # 按画幅选择测试图分辨率；未知画幅回退到 16:9 的 640x360
         width, height = {
             "9:16": (360, 640),
             "16:9": (640, 360),
@@ -115,9 +118,12 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
             "4:3": (640, 480),
             "21:9": (840, 360),
         }.get(request.aspect_ratio, (640, 360))
+        # 时长钳制在 1–5 秒，控制占位视频的渲染开销
         duration = max(1.0, min(float(request.duration_s or 1.0), 5.0))
+        # 临时目录随 with 退出自动清理
         with tempfile.TemporaryDirectory(prefix="reelreverse-mock-") as directory:
             output = Path(directory) / "mock.mp4"
+            # lavfi 虚拟源 testsrc2 生成测试图案，ultrafast 编码降低渲染耗时
             command = [
                 ffmpeg,
                 "-hide_banner",
@@ -138,6 +144,7 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
                 "+faststart",
                 str(output),
             ]
+            # subprocess 60 秒超时，防止 ffmpeg 挂起
             result = subprocess.run(
                 command,
                 capture_output=True,
@@ -146,12 +153,14 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
                 errors="replace",
                 timeout=60,
             )
+            # 三重校验：退出码为 0、文件存在、文件非空，任一不满足视为渲染失败
             if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
                 raise RuntimeError("mock ffmpeg render failed")
             return output.read_bytes()
 
     def _render_svg(self, request: VideoGenerationRequest) -> bytes:
         """Render an escaped SVG placeholder when ffmpeg is unavailable."""
+        # 文本先截断再 HTML 转义，防止用户内容注入 SVG 标签
         title = html.escape((request.title or "Mock Video")[:60])
         prompt = html.escape((request.prompt or "")[:140])
         shot = html.escape(f"SHOT {request.shot_index:02d}")
@@ -169,6 +178,7 @@ class MockVideoGenerationAdapter(VideoGenerationAdapter):
 def create_adapter(settings: Settings) -> VideoGenerationAdapter:
     """Create the configured provider adapter or fail with a capability error."""
     provider = (settings.video_provider or "mock").strip().lower()
+    # 目前仅接入 mock 渠道；其他供应商需完成正式 API 验证后再补适配器
     if provider == "mock":
         return MockVideoGenerationAdapter(settings)
     raise GenerationProviderError(
@@ -180,6 +190,7 @@ def capabilities(settings: Settings) -> dict:
     """Describe provider readiness and supported generation limits without secrets."""
     provider = (settings.video_provider or "mock").strip().lower()
     mock = provider == "mock"
+    # ready 仅在 mock 渠道为真；credential_configured 只回传布尔，不泄露密钥本身
     return {
         "provider": provider,
         "label": "Mock 本地演示" if mock else provider,

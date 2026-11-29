@@ -5,9 +5,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# 镜头来源判定的封闭枚举
 Origin = Literal["filmed", "ai_generated", "code_generated", "unknown"]
+# 生成提示词的输出语言
 PromptLanguage = Literal["en", "zh"]
+# 参考逆向项目的模式：只取风格 / 只取结构 / 全量参考
 ReferenceMode = Literal["style", "structure", "full"]
+# 模板套用时可选择覆盖的字段集合
 TemplateField = Literal[
     "shot_type",
     "camera_movement",
@@ -70,6 +74,7 @@ class RecipeShot(BaseModel):
 class Recipe(BaseModel):
     """A complete reverse-engineering recipe derived from a finished analysis."""
 
+    # 前七项直接取自项目与镜头数据
     title: str
     source_filename: str
     duration: float
@@ -77,6 +82,7 @@ class Recipe(BaseModel):
     height: int
     fps: float
     shots: list[RecipeShot]
+    # 以下为汇总统计：切点数、每分钟切点数、平均镜头时长、节奏结论、来源分布
     cut_count: int
     cuts_per_minute: float
     avg_shot_seconds: float
@@ -91,6 +97,7 @@ class ReferenceContext(BaseModel):
 
     project_id: str
     mode: ReferenceMode = "style"
+    # 创建提示词项目时从源分析项目冻结的配方快照
     recipe: Recipe
 
 
@@ -102,16 +109,19 @@ class EntityItem(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=1000)
     appearance: str = Field(default="", max_length=1000)
+    # 生成时必须保留的外观特征清单（跨镜头一致性硬约束）
     must_keep: list[str] = Field(default_factory=list)
 
 
 class EntityBible(BaseModel):
     """Continuity definitions applied across all shots in a prompt plan."""
 
+    # 四类实体的定义清单，生成计划时注入各镜头保持一致
     characters: list[EntityItem] = Field(default_factory=list)
     products: list[EntityItem] = Field(default_factory=list)
     wardrobe: list[EntityItem] = Field(default_factory=list)
     scenes: list[EntityItem] = Field(default_factory=list)
+    # 额外的一致性规则文本（如"全程同一发型"）
     consistency_rules: list[str] = Field(default_factory=list)
 
 
@@ -124,6 +134,7 @@ class PromptBrief(BaseModel):
     idea: str = Field(min_length=2, max_length=2000)
     target_model: str = Field(default="generic", max_length=80)
     language: PromptLanguage = "en"
+    # 时长限 3~120 秒、镜头数限 1~8，约束生成计划的规模
     duration_s: float = Field(default=15.0, ge=3.0, le=120.0)
     aspect_ratio: str = Field(default="16:9", max_length=20)
     shot_count: int = Field(default=4, ge=1, le=8)
@@ -132,6 +143,7 @@ class PromptBrief(BaseModel):
     audience: str = Field(default="", max_length=500)
     negative_prompt: str = Field(default="", max_length=1000)
     constraints: list[str] = Field(default_factory=list)
+    # 可选：引用某个逆向分析项目作为参考，并选择参考模式
     reference_project_id: str | None = None
     reference_mode: ReferenceMode = "style"
     entity_bible: EntityBible = Field(default_factory=EntityBible)
@@ -142,6 +154,7 @@ class ShotAnalysisUpdate(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # PATCH 语义：None 表示不修改该字段，传值才覆盖
     shot_type: str | None = Field(default=None, max_length=80)
     camera_movement: str | None = Field(default=None, max_length=100)
     subject: str | None = Field(default=None, max_length=500)
@@ -172,6 +185,7 @@ class TimelineSplitRequest(BaseModel):
 class TimelineMergeRequest(BaseModel):
     """Request body identifying exactly two shots to merge."""
 
+    # 恰好两个镜头 ID：min/max 长度双重约束请求体
     shot_ids: list[int] = Field(min_length=2, max_length=2)
 
 
@@ -191,7 +205,9 @@ class ShotTemplateApply(BaseModel):
     """Template and target-shot selection for a template application."""
 
     template_id: int = Field(ge=1)
+    # 目标镜头序号列表；为空表示应用到全部镜头
     shot_indices: list[int] = Field(default_factory=list)
+    # 默认只套用视觉相关字段，不含提示词正文，避免覆盖手工润色
     fields: list[TemplateField] = Field(
         default_factory=lambda: [
             "shot_type",
@@ -221,6 +237,7 @@ class PromptShot(BaseModel):
     negative_prompt: str = Field(default="")
     transition: str = Field(default="")
     remake_notes: str = Field(default="")
+    # 溯源的参考镜头序号（从 1 起）；锁定字段后重新生成时不会被覆盖
     source_shot_index: int | None = Field(default=None, ge=1)
     locked_fields: list[str] = Field(default_factory=list)
 
@@ -230,6 +247,7 @@ class PromptShotUpdate(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # PATCH 语义：None 表示不修改该字段，传值才覆盖
     shot_type: str | None = Field(default=None, max_length=80)
     camera_movement: str | None = Field(default=None, max_length=100)
     subject: str | None = Field(default=None, max_length=500)
@@ -249,16 +267,20 @@ class GenerationJobCreate(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # 选择的镜头序号；为空表示生成全部镜头
     shot_indices: list[int] = Field(default_factory=list, max_length=100)
     aspect_ratio: str = Field(default="", max_length=20)
     model: str = Field(default="", max_length=80)
+    # 幂等键：相同键的重复提交会返回已存在的任务而非新建
     idempotency_key: str | None = Field(default=None, max_length=120)
 
 
 class CostEstimateRequest(BaseModel):
     """Inputs for pre-upload analysis cost estimation."""
 
+    # 视频时长（秒），上限 10800 即 3 小时
     video_duration: float = Field(gt=0, le=10800)
+    # 用户已知的镜头数；不填则按默认秒/镜头估算
     estimated_shots: int | None = Field(default=None, ge=1, le=1000)
 
 
@@ -266,7 +288,9 @@ class ShareCreate(BaseModel):
     """Share permission, optional expiry, and optional pinned version."""
 
     permission: Literal["read", "comment"] = "read"
+    # 有效期天数；None 表示创建永久链接
     expires_in_days: int | None = Field(default=None, ge=1, le=365)
+    # 固定到的版本 ID；None 表示分享始终跟随当前内容
     version_id: str | None = None
 
 
@@ -289,8 +313,11 @@ class PromptPlan(BaseModel):
     duration_s: float = Field(default=15.0, ge=0.0)
     aspect_ratio: str = Field(default="16:9")
     global_style: str = Field(default="")
+    # 目标模型的适配参数（不同 provider 的生成建议差异）
     target_profile: dict = Field(default_factory=dict)
     shots: list[PromptShot] = Field(default_factory=list)
+    # 生成过程中的假设与告警，前端原样展示给用户
     assumptions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # 默认取当前 UTC 时间作为计划生成时刻
     generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

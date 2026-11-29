@@ -15,6 +15,7 @@ from . import recipe as recipe_service
 
 def _clock_srt(seconds: float) -> str:
     """Format seconds as an SRT timestamp with millisecond precision."""
+    # 负时间钳制为 0；先换算成毫秒再逐级 divmod 成 SRT 的 HH:MM:SS,mmm
     milliseconds = max(0, round(float(seconds) * 1000))
     hours, remainder = divmod(milliseconds, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
@@ -24,8 +25,10 @@ def _clock_srt(seconds: float) -> str:
 
 def render_shots_csv(plan: PromptPlan) -> str:
     """Render the shot table as UTF-8 CSV for spreadsheet workflows."""
+    # newline="" 交由 csv 模块自行处理换行，避免 Windows 下出现双换行
     output = io.StringIO(newline="")
     writer = csv.writer(output)
+    # 固定表头：编号、起止时间、镜头属性、Prompt、来源与锁定字段
     writer.writerow(
         [
             "index",
@@ -72,6 +75,7 @@ def render_shots_srt(plan: PromptPlan) -> str:
     """Render per-shot timing and text as an SRT subtitle skeleton."""
     blocks = []
     for position, shot in enumerate(plan.shots, start=1):
+        # 字幕文本优先拼接 主体/动作/场景，全空时回退用 Prompt
         text = " / ".join(
             value for value in [shot.subject, shot.action, shot.scene] if value
         ) or shot.prompt
@@ -86,6 +90,7 @@ def _keyframe_path(settings: Settings, shot: Shot) -> Path | None:
     if not shot.keyframe_path:
         return None
     path = Path(shot.keyframe_path)
+    # 相对路径基于数据目录解析；文件已不存在则返回 None
     if not path.is_absolute():
         path = settings.data_dir / path
     return path if path.is_file() else None
@@ -100,7 +105,9 @@ def build_prompt_zip(
 ) -> bytes:
     """Build a self-contained delivery ZIP with plan, versions, manifest, and assets."""
     buffer = io.BytesIO()
+    # 全程内存打包，DEFLATE 压缩
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        # 顶层核心交付物：Markdown/JSON 双格式方案 + 镜头表 + 字幕骨架
         archive.writestr("prompt-plan.md", prompt_export.render_prompt_markdown(plan))
         archive.writestr("prompt-plan.json", prompt_export.render_prompt_json(plan))
         archive.writestr("shots.csv", render_shots_csv(plan))
@@ -128,6 +135,7 @@ def build_prompt_zip(
             ),
         )
 
+        # 参考项目的 Recipe 快照放入 reference/ 子目录（如有）
         reference = project.reference_snapshot_json or {}
         if reference.get("recipe"):
             recipe = Recipe.model_validate(reference["recipe"])
@@ -135,16 +143,19 @@ def build_prompt_zip(
             archive.writestr("reference/video.json", recipe_service.render_json(recipe))
 
         if source_project is not None:
+            # 通过 source_shot_index 关联回源项目镜头，只打包实际存在的关键帧
             by_index = {shot.index: shot for shot in source_project.shots}
             for generated in plan.shots:
                 source = by_index.get(generated.source_shot_index or 0)
                 path = _keyframe_path(settings, source) if source else None
                 if path:
+                    # 命名为 keyframes/ref-shot-NN，保留原始扩展名（缺省 .jpg）
                     archive.write(
                         path,
                         f"keyframes/ref-shot-{source.index:02d}{path.suffix or '.jpg'}",
                     )
 
+        # README 清单：方案概要 + 包内每个文件的用途说明
         manifest = (
             f"# {plan.title or project.title}\n\n"
             f"- 目标模型：{plan.target_model}\n"

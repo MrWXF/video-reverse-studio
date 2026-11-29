@@ -17,11 +17,13 @@ class RetryableServiceError(RuntimeError):
 
 def is_retryable_exception(exc: BaseException) -> bool:
     """Classify transient provider, timeout, and process errors as retryable."""
+    # 显式类型：自定义可重试错误、超时、连接错误、子进程超时（如 ffmpeg）
     if isinstance(
         exc,
         (RetryableServiceError, TimeoutError, ConnectionError, subprocess.TimeoutExpired),
     ):
         return True
+    # 各家 SDK 没有公共基类，退化为按异常类名匹配常见的瞬时错误
     name = type(exc).__name__.lower()
     return any(
         marker in name
@@ -38,6 +40,7 @@ def is_retryable_exception(exc: BaseException) -> bool:
 
 def retry_delay(attempt: int, base_delay: float, max_delay: float) -> float:
     """Return an exponential backoff delay for a 1-based attempt."""
+    # 指数退避：base * 2^(attempt-1)，并用 max_delay 封顶
     return min(max_delay, base_delay * (2 ** max(0, attempt - 1)))
 
 
@@ -58,9 +61,11 @@ def retry_call(
         try:
             return operation()
         except Exception as exc:
+            # 最后一次尝试、或异常判定为不可重试：原样抛出，不吞错
             if attempt >= attempts or not retry_if(exc):
                 raise
             delay = retry_delay(attempt, base_delay, max_delay)
+            # 调用方未提供回调时记 warning 日志
             if on_retry is not None:
                 on_retry(attempt, exc, delay)
             else:
@@ -71,4 +76,5 @@ def retry_call(
                     exc,
                 )
             sleep(delay)
+    # 循环内必 return 或 raise，这里仅为满足类型检查的兜底
     raise AssertionError("unreachable")

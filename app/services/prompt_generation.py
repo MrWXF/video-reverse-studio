@@ -53,6 +53,7 @@ def _update_project(
     error: str | None = None,
 ) -> None:
     """Update worker-visible project fields, clamp progress, and commit immediately."""
+    # 仅覆盖调用方显式传入的字段，未传的保持原值
     if status is not None:
         project.status = status
     if step is not None:
@@ -74,11 +75,14 @@ def run_prompt_generation(
     """Generate and persist a prompt plan with bounded concurrency and retries."""
     settings = get_settings()
     trace_id = request_id or f"prompt-{project_id}"
+    # 把 trace_id 写入日志上下文，后续日志自动带上该标识
     token = request_id_ctx.set(trace_id)
+    # 外层已预留并发槽位则直接复用，否则需自行抢占
     slot_held = reserved or capacity.is_reserved("prompt")
     if not slot_held:
         slot_held = capacity.acquire_job(settings.max_active_jobs, kind="prompt")
         if not slot_held:
+            # 抢不到槽位：开独立会话把项目标记为失败并提示系统繁忙
             with SessionLocal() as db:
                 project = db.get(PromptProject, project_id)
                 if project is not None:
@@ -95,9 +99,11 @@ def run_prompt_generation(
             if project is None:
                 logger.error("prompt project missing: %s", project_id)
                 return
+            # 重读最新状态，识别任务启动前用户已发起的取消
             db.refresh(project)
             if project.status == "cancelled":
                 return
+            # 从项目 JSON 快照还原简报与参考项目上下文（参考可能为空）
             brief = PromptBrief.model_validate(project.brief_json or {})
             reference = (
                 ReferenceContext.model_validate(project.reference_snapshot_json)
@@ -107,11 +113,13 @@ def run_prompt_generation(
             _update_project(db, project, status="running", step="planning", progress=0.15)
             gateway = LLMGateway(settings)
 
+            # 单次尝试：先生成候选方案，再规范化清洗；供重试框架反复调用
             def generate_attempt() -> tuple[PromptPlan, list[str]]:
                 """Generate and normalize one candidate plan for a retry attempt."""
                 candidate, attempt_notes = generate_prompt_plan(
                     brief, gateway, reference
                 )
+                # 生成阶段占主要耗时，进入校验时进度直接推进到 0.85
                 _update_project(db, project, step="validating", progress=0.85)
                 candidate = normalize_prompt_plan(
                     candidate,
@@ -121,6 +129,7 @@ def run_prompt_generation(
                 )
                 return candidate, attempt_notes
 
+            # 重试回调：回滚清除会话脏状态，把脱敏后的失败原因落库供 UI 展示
             def on_retry(attempt: int, exc: BaseException, delay: float) -> None:
                 """Persist retry state so the UI can show transient failures."""
                 db.rollback()
@@ -144,19 +153,23 @@ def run_prompt_generation(
                     max_delay=settings.retry_max_delay_s,
                     on_retry=on_retry,
                 )
+                # 把本次尝试的说明（Mock / 降级）并入方案警告
                 plan.warnings.extend(notes)
 
+                # 最终落库前再确认一次没有被取消
                 db.refresh(project)
                 if project.status == "cancelled":
                     return
 
                 project.title = plan.title or project.title
                 project.plan_json = plan.model_dump(mode="json")
+                # 汇总 LLM 用量与执行元数据，附 trace_id 便于排查
                 project.metrics = {
                     **gateway.stats(),
                     **gateway.execution_metadata(),
                     "request_id": trace_id,
                 }
+                # 为本次生成结果创建版本快照
                 create_prompt_version(db, project, "generate")
                 _update_project(
                     db,
@@ -169,12 +182,14 @@ def run_prompt_generation(
             except Exception as exc:
                 logger.exception("prompt generation failed for project %s", project_id)
                 db.rollback()
+                # 失败路径：回滚后把脱敏错误写入项目状态并提交
                 project.status = "failed"
                 project.step = "failed"
                 project.error = redact_exception(exc, settings)
                 project.updated_at = datetime.now(timezone.utc)
                 db.commit()
     finally:
+        # 只释放自己抢占的槽位（外部预留的不动），并恢复日志上下文
         if slot_held and not capacity.is_owned("prompt"):
             capacity.release_job("prompt")
         request_id_ctx.reset(token)
@@ -190,6 +205,7 @@ def generate_prompt_plan(
     Disabled or unconfigured models return a deterministic mock plan. Retryable
     provider failures are wrapped so the caller can apply bounded retries.
     """
+    # LLM 总开关关闭：返回确定性 Mock 方案，不调用任何模型
     if not gateway.enabled:
         return mock_prompt_plan(
             brief,
@@ -199,6 +215,7 @@ def generate_prompt_plan(
         ), ["Mock 模式：未调用文本模型"]
 
     llm = gateway.chat_model()
+    # 未配置文本模型：同样降级为 Mock 方案
     if llm is None:
         return mock_prompt_plan(
             brief,
@@ -207,11 +224,13 @@ def generate_prompt_plan(
             catalog_path=gateway.settings.prompt_catalog_file,
         ), ["未配置文本模型，已使用 Mock 方案"]
 
+    # 组装消息：系统提示词 + 简报/参考序列化文本
     messages = [
         SystemMessage(content=load_prompt("video_prompt_generation")),
         HumanMessage(content=_brief_text(brief, reference)),
     ]
 
+    # 首选结构化输出（schema 约束），include_raw 便于统计 token 用量
     try:
         structured = llm.with_structured_output(PromptPlan, include_raw=True)
         result = structured.invoke(messages)
@@ -221,17 +240,20 @@ def generate_prompt_plan(
             gateway.record_usage(raw)
         if parsed is not None:
             return parsed, ["结构化模型输出"]
+        # parsed 为空说明 schema 解析失败，抛错触发降级
         raise ValueError("结构化输出解析失败")
     except Exception as exc:
         logger.warning("structured prompt plan failed: %s", exc)
         gateway.record_degradation("结构化提示词输出失败，改用 JSON 解析")
 
+    # 降级路径：退回通用 JSON 解析器再试一次
     try:
         chain = llm | JsonOutputParser()
         data = chain.invoke(messages)
         return PromptPlan.model_validate(data), ["结构化输出失败，已使用 JSON 解析降级"]
     except Exception as exc:
         logger.error("prompt plan generation failed: %s", exc)
+        # 可重试的 provider 异常包装后上抛，交由外层做有界重试；其余直接失败
         if is_retryable_exception(exc):
             raise RetryableServiceError(
                 redact_exception(exc, gateway.settings, limit=500)
@@ -241,12 +263,14 @@ def generate_prompt_plan(
 
 def _brief_text(brief: PromptBrief, reference: ReferenceContext | None = None) -> str:
     """Serialize the brief and reference-inheritance rules into model instructions."""
+    # 简报整体序列化为 JSON，作为用户消息主体
     payload = json.dumps(brief.model_dump(mode="json"), ensure_ascii=False, indent=2)
     text = (
         "请根据以下创意简报生成视频提示词方案。"
         "严格按 schema 输出，不要输出 Markdown 代码块。\n\n"
         f"{payload}"
     )
+    # 附带参考项目上下文，并说明三种继承模式各自的约束
     if reference is not None:
         reference_payload = json.dumps(
             compact_reference(reference), ensure_ascii=False, indent=2
@@ -271,17 +295,20 @@ def normalize_prompt_plan(
 ) -> PromptPlan:
     """Normalize model output into a complete, time-aligned prompt plan."""
     catalog = load_catalog(catalog_path)
+    # 模型可能乱序返回，先按 index 排序；一个镜头都没有则直接失败
     shots = sorted(plan.shots, key=lambda item: item.index)
     if not shots:
         raise RuntimeError("模型未返回任何镜头")
 
     warnings = list(plan.warnings)
+    # 全局风格兜底链：模型输出 > 简报风格 > 参考项目风格 > 默认值
     global_style = (
         plan.global_style.strip()
         or brief.style
         or _reference_style(reference)
         or "cinematic natural style"
     )
+    # 超出目标镜头数则截断；数量不符统一记入警告
     if len(shots) > brief.shot_count:
         shots = shots[: brief.shot_count]
         warnings.append(f"镜头数超过目标，已截断为 {brief.shot_count} 个")
@@ -290,21 +317,25 @@ def normalize_prompt_plan(
             f"目标为 {brief.shot_count} 个镜头，模型返回 {len(shots)} 个"
         )
 
+    # 逐镜估算时长：优先 duration 字段，其次起止差，兜底均分；下限 0.1s
     durations = []
     fallback_duration = brief.duration_s / len(shots)
     for shot in shots:
         duration = shot.duration or (shot.end_s - shot.start_s)
         durations.append(max(0.1, duration or fallback_duration))
 
+    # 按比例整体缩放，让总时长精确等于简报目标
     total = sum(durations)
     scale = brief.duration_s / total if total > 0 else 1.0
     cursor = 0.0
     normalized_shots: list[PromptShot] = []
 
+    # 逐镜重写时间轴并补齐缺省字段
     for index, (shot, raw_duration) in enumerate(
         zip(shots, durations, strict=False), start=1
     ):
         duration = round(raw_duration * scale, 3)
+        # 最后一个镜头吸收取整误差，保证精确收尾在简报总时长上
         if index == len(shots):
             duration = round(brief.duration_s - cursor, 3)
         duration = max(0.1, duration)
@@ -313,20 +344,24 @@ def normalize_prompt_plan(
         shot.end_s = round(cursor + duration, 3)
         shot.duration = duration
         cursor = shot.end_s
+        # 缺省字段兜底：空 prompt 现场合成，其余字段给保守默认值
         shot.prompt = shot.prompt.strip() or _compose_prompt(shot, brief, global_style)
         shot.negative_prompt = shot.negative_prompt or brief.negative_prompt
         shot.shot_type = shot.shot_type or "中景"
         shot.camera_movement = shot.camera_movement or "固定"
+        # 转场按镜头序号从词表轮换取值，避免千篇一律
         shot.transition = shot.transition or catalog["transitions"][
             (index - 1) % len(catalog["transitions"])
         ]
         shot.locked_fields = _clean_locked_fields(shot.locked_fields)
+        # structure/full 模式：按位置循环对齐参考镜头并回填来源索引
         if reference is not None and reference.mode in {"structure", "full"}:
             source_shots = reference.recipe.shots
             if source_shots and not shot.source_shot_index:
                 shot.source_shot_index = source_shots[(index - 1) % len(source_shots)].index
         normalized_shots.append(shot)
 
+    # 标题/摘要缺省时从简报内容生成
     plan.title = plan.title.strip() or brief.title.strip() or brief.idea[:40]
     plan.summary = plan.summary.strip() or (
         f"围绕“{brief.idea[:80]}”生成 {len(normalized_shots)} 个可执行镜头。"
@@ -337,6 +372,7 @@ def normalize_prompt_plan(
     plan.aspect_ratio = brief.aspect_ratio
     plan.global_style = global_style
     plan.shots = normalized_shots
+    # 同步简报级元数据与目标模型画像，合并原警告与结构校验结果
     plan.target_profile = get_model_profile(brief.target_model)
     plan.warnings = [*warnings, *validate_prompt_plan(plan, brief.duration_s)]
     plan.generated_at = generated_at or datetime.now(timezone.utc)
@@ -349,6 +385,7 @@ def _compose_prompt(
     global_style: str = "",
 ) -> str:
     """Compose a baseline prompt when the model omitted or cleared the shot prompt."""
+    # 各槽位缺省时使用保守的英文兜底文案
     subject = shot.subject or "the main subject"
     action = shot.action or "performs a clear, visually readable action"
     scene = shot.scene or "a clean cinematic environment"
@@ -361,6 +398,7 @@ def _compose_prompt(
         f"{brief.aspect_ratio} aspect ratio, optimized for {brief.target_model}, "
         "detailed texture, realistic motion, high production value"
     )
+    # 附加最多 3 条实体一致性规则，保障跨镜连贯
     rules = [rule for rule in brief.entity_bible.consistency_rules if rule][:3]
     if rules:
         prompt += ", continuity: " + "; ".join(rules)
@@ -376,11 +414,13 @@ def mock_prompt_plan(
 ) -> PromptPlan:
     """Build a deterministic catalog-based plan for demos, tests, and provider outages."""
     scenario = (scenario or "success").lower().strip()
+    # fail 场景直接抛错，slow 场景短暂停顿模拟耗时
     if scenario == "fail":
         raise MockScenarioError("Mock 已按配置模拟提示词生成失败")
     if scenario == "slow":
         time.sleep(0.05)
     catalog = load_catalog(catalog_path)
+    # 用创意文本哈希做种子：同一输入得到可复现的 Mock 方案
     seed = int(hashlib.sha1(brief.idea.encode("utf-8")).hexdigest()[:8], 16)
     count = brief.shot_count
     step = brief.duration_s / count
@@ -397,6 +437,7 @@ def mock_prompt_plan(
     entity_subject = _entity_subject(brief)
     entity_scene = _entity_scene(brief)
 
+    # local 混入镜头序号并配合不同除数取模，让各维度取值互相错开
     for index in range(1, count + 1):
         local = seed + index * 31
         shot_type = catalog["shot_types"][local % len(catalog["shot_types"])]
@@ -409,6 +450,7 @@ def mock_prompt_plan(
         ]
         palette = catalog["palettes"][(local // 11) % len(catalog["palettes"])]
         source_shot_index = None
+        # 按位置循环取参考镜头，依据继承模式决定覆盖哪些维度
         if reference_shots:
             source_shot = reference_shots[(index - 1) % len(reference_shots)]
             if reference.mode in {"structure", "full"}:
@@ -418,8 +460,10 @@ def mock_prompt_plan(
             if reference.mode in {"style", "full"}:
                 lighting = source_shot.lighting or lighting
                 palette = source_shot.color_palette or palette
+            # 其余模式退回参考项目的整体调色板（取前 5 色）
             elif reference_palette:
                 palette = reference_palette[:5]
+        # 均分总时长生成时间轴
         start_s = round((index - 1) * step, 3)
         end_s = round(index * step, 3)
         shot = PromptShot(
@@ -509,6 +553,7 @@ def regenerate_prompt_shot(
     preserved. The function returns the updated plan and current gateway usage
     metrics; it does not persist the plan or create a version snapshot.
     """
+    # 从项目 JSON 快照还原简报、现有方案与参考上下文
     brief = PromptBrief.model_validate(project.brief_json or {})
     plan = PromptPlan.model_validate(project.plan_json or {})
     reference = (
@@ -516,6 +561,7 @@ def regenerate_prompt_shot(
         if project.reference_snapshot_json
         else None
     )
+    # 按 index 定位待重生成的镜头
     current = next(
         (shot for shot in plan.shots if shot.index == shot_index),
         None,
@@ -527,10 +573,12 @@ def regenerate_prompt_shot(
     gateway = LLMGateway(settings)
     candidate = None
     notes: list[str] = []
+    # prompt 字段被锁定时不调用模型，直接走本地重生成
     if gateway.enabled and "prompt" not in locked:
         candidate = _model_regenerate_shot(brief, current, gateway, reference)
         if candidate is not None:
             notes.append("单镜已由文本模型重生成")
+    # 模型重生成失败或未启用时，降级为本地词表重生成
     if candidate is None:
         candidate = _local_regenerate_shot(
             brief,
@@ -540,21 +588,25 @@ def regenerate_prompt_shot(
         )
         notes.append("单镜已局部重生成")
 
+    # 以当前镜头深拷贝为底：未锁定字段用候选覆盖，锁定字段强制沿用当前值
     merged = current.model_copy(deep=True)
     for field in _LOCKABLE_FIELDS - locked:
         if hasattr(candidate, field):
             setattr(merged, field, getattr(candidate, field))
     for field in locked:
         setattr(merged, field, getattr(current, field))
+    # 序号、时间轴与来源映射不参与重生成，一律保持当前值
     merged.index = current.index
     merged.start_s = current.start_s
     merged.end_s = current.end_s
     merged.duration = current.duration
     merged.source_shot_index = current.source_shot_index
     merged.locked_fields = list(locked)
+    # 合并后 prompt 仍为空时现场合成一条基线
     if not merged.prompt.strip():
         merged.prompt = _compose_prompt(merged, brief, plan.global_style)
 
+    # 原位替换目标镜头，警告去重合并；本函数不落库、不建版本快照
     plan.shots = [
         merged if shot.index == shot_index else shot for shot in plan.shots
     ]
@@ -573,6 +625,7 @@ def _model_regenerate_shot(
     llm = gateway.chat_model()
     if llm is None:
         return None
+    # 明确要求只重写当前镜头且不得改动时间轴字段，附上简报与实体设定
     prompt = (
         "只重写下面这一个镜头，保持整体创意与镜头时间轴不变。"
         "返回完整 PromptShot 对象，不要修改 index、start_s、end_s、duration。\n\n"
@@ -580,6 +633,7 @@ def _model_regenerate_shot(
         f"Entity Bible：\n{_entity_context(brief)}\n\n"
         f"当前镜头：\n{json.dumps(current.model_dump(mode='json'), ensure_ascii=False, indent=2)}"
     )
+    # 结构化输出 + 有界重试调用模型；任何异常都返回 None 交由上层降级
     try:
         structured = llm.with_structured_output(PromptShot, include_raw=True)
         result = retry_call(
@@ -593,6 +647,7 @@ def _model_regenerate_shot(
             base_delay=gateway.settings.retry_base_delay_s,
             max_delay=gateway.settings.retry_max_delay_s,
         )
+        # 从 raw 响应记录 token 用量，返回解析结果
         raw = result.get("raw") if isinstance(result, dict) else None
         if raw is not None:
             gateway.record_usage(raw)
@@ -611,10 +666,12 @@ def _local_regenerate_shot(
     """Build a replacement shot from local catalog vocabulary without a model call."""
     catalog = load_catalog(catalog_path)
     candidate = current.model_copy(deep=True)
+    # 种子混入随机 uuid，保证每次本地重生成结果都不同
     seed = int(
         hashlib.sha1(f"{current.prompt}:{uuid.uuid4().hex}".encode("utf-8")).hexdigest()[:8],
         16,
     )
+    # 仅重抽未锁定字段：词表取值用不同除数错开组合
     if "shot_type" not in locked:
         candidate.shot_type = catalog["shot_types"][seed % len(catalog["shot_types"])]
     if "camera_movement" not in locked:
@@ -633,6 +690,7 @@ def _local_regenerate_shot(
         candidate.color_palette = catalog["palettes"][
             (seed // 11) % len(catalog["palettes"])
         ]
+    # prompt 未锁定时基于新抽到的字段重新合成提示词
     if "prompt" not in locked:
         candidate.prompt = _compose_prompt(
             candidate,
