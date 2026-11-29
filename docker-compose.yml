@@ -3,6 +3,36 @@
 version: "2.4"
 
 services:
+  # PostgreSQL：项目主数据库。不映射宿主端口，仅 compose 内网可达（app 通过主机名 db 连接）。
+  db:
+    image: postgres:18-alpine
+    container_name: video-reverse-studio-db
+    environment:
+      # 密码来自服务器 .env 的 VRS_PG_PASSWORD（compose 变量替换会自动读取同目录 .env）
+      POSTGRES_USER: vrs_app
+      POSTGRES_PASSWORD: ${VRS_PG_PASSWORD:?请在 .env 配置 VRS_PG_PASSWORD}
+      POSTGRES_DB: video_reverse_studio
+    volumes:
+      - ./data/pg:/var/lib/postgresql/data
+    restart: unless-stopped
+    # 服务器 4GB 内存与其他生产服务共用，压低 PG 内存占用并限制容器上限防 OOM。
+    mem_limit: 384m
+    # 连接数与共享缓冲按小规格调优：应用池峰值 15 连接 + 预留，足够且不越内存上限。
+    command: >
+      postgres -c max_connections=40 -c shared_buffers=64MB
+               -c effective_cache_size=192MB -c maintenance_work_mem=32MB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vrs_app -d video_reverse_studio"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   app:
     build:
       context: .
@@ -18,6 +48,10 @@ services:
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    # 数据库就绪后再启动应用（compose v1 兼容 2.4 语法的条件依赖）。
+    depends_on:
+      db:
+        condition: service_healthy
     # 服务器仅 4GB 内存且与其他生产服务共用，限制容器内存防 OOM 拖垮 enstud。
     mem_limit: 1g
     healthcheck:

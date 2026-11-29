@@ -1,4 +1,8 @@
-"""Database engine setup, session lifecycle, and lightweight SQLite migrations."""
+"""Database engine setup, session lifecycle, and lightweight SQLite migrations.
+
+项目数据库为 PostgreSQL（DATABASE_URL 必填）；SQLite 仅作为测试与嵌入式场景的兼容
+目标保留——相关代码全部有方言判断，对 PG 运行时是空操作。
+"""
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -10,16 +14,25 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from .config import get_settings
 
 settings = get_settings()
-# SQLite 默认禁止跨线程复用连接，需关闭校验以适配 FastAPI 的线程池；其他数据库无此参数
-connect_args = {"check_same_thread": False} if settings.db_url.startswith("sqlite") else {}
+_is_sqlite = settings.db_url.startswith("sqlite")
+if _is_sqlite:
+    # SQLite 默认禁止跨线程复用连接，需关闭校验以适配 FastAPI 的线程池；文件库也无需连接池
+    connect_args = {"check_same_thread": False}
+    pool_kwargs: dict = {}
+else:
+    # PostgreSQL：小连接池 + 可溢出，兼顾并发请求与数据库 max_connections 上限
+    connect_args = {}
+    pool_kwargs = {"pool_size": 5, "max_overflow": 10, "pool_timeout": 30}
 # pool_pre_ping：借出连接前先探活，自动丢弃失效连接（如数据库重启后）
-engine = create_engine(settings.db_url, connect_args=connect_args, pool_pre_ping=True)
+engine = create_engine(
+    settings.db_url, connect_args=connect_args, pool_pre_ping=True, **pool_kwargs
+)
 # autoflush=False 避免隐式刷新打断调用节奏；expire_on_commit=False 让提交后对象仍可读，
 # 响应序列化无需回库刷新属性
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
-if settings.db_url.startswith("sqlite"):
+if _is_sqlite:
 
     @event.listens_for(engine, "connect")
     def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:

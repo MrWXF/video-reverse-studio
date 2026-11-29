@@ -11,10 +11,11 @@
 ```
 浏览器 ──HTTP:9004──▶ Nginx (宿主机) ──▶ Docker 容器 video-reverse-studio (uvicorn, 127.0.0.1:8900)
                                               │
+                                              ├──▶ db 容器 video-reverse-studio-db (PostgreSQL 18，仅 compose 内网)
                                               └──▶ token-plan 网关 (OpenAI 兼容，qwen4-max)
 ```
 
-- **Docker**：应用及 ffmpeg 打进镜像；数据经 `./data` 卷持久化（SQLite + 上传视频 + 产物）。
+- **Docker**：应用及 ffmpeg 打进镜像；数据经 `./data` 卷持久化（PostgreSQL 数据在 `./data/pg` + 上传视频 + 产物）。
 - **Nginx 9004**：与 ai-weekly-report（9003）同宿主机 Nginx，处理 512MB 上传与 SSE 透传。
 - **端口约定**：80 = enstud-nginx（勿动）；3000 = ai-weekly-report；9003 = ai-weekly-report 入口；**9004 = 本项目入口**。
 - 认证：应用层 HTTP Basic（`APP_PASSWORD` 非空即启用，`/healthz` 公开）。
@@ -60,10 +61,39 @@ ssh ubuntu@49.234.13.105
 cd ~/video-reverse-studio
 tar -xzf ~/vrs.tar.gz -C .
 docker-compose build            # 重建镜像
-docker rm -f video-reverse-studio   # ⚠️ 必须先删旧容器，见下方注意事项
+docker rm -f video-reverse-studio   # ⚠️ 必须先删旧容器，见下方注意事项（db 容器无需删）
 docker-compose up -d            # 全新创建（data 卷保留，分析结果不丢）
 docker image prune -f           # 清理悬空旧镜像
 ```
+
+## 2.5 数据库切换 PostgreSQL 迁移（一次性，随下次发布执行）
+
+项目数据库已改为 PostgreSQL（compose 自带 `db` 服务）。服务器首次升级到本版本时：
+
+```bash
+# 0) 服务器 .env 追加两行（生成一个强密码，两处保持一致）：
+#    VRS_PG_PASSWORD=<强密码>
+#    DATABASE_URL=postgresql+psycopg://vrs_app:<同密码>@db:5432/video_reverse_studio
+
+# 1) 先单独拉起数据库并等 healthy（首次会初始化 ./data/pg）
+docker-compose up -d db && docker-compose ps   # db 显示 healthy 后继续
+
+# 2) 按常规流程重建应用容器（镜像已内置 psycopg 驱动与迁移脚本；
+#    应用启动会在空 PG 里自动建表）
+docker-compose build
+docker rm -f video-reverse-studio
+docker-compose up -d
+
+# 3) 把旧 SQLite 数据灌入 PG（幂等：目标已有数据会拒绝；旧 data/app.db 原样保留作回退）
+docker exec video-reverse-studio python scripts/migrate_sqlite_to_pg.py \
+    "postgresql+psycopg://vrs_app:<密码>@db:5432/video_reverse_studio" /app/data/app.db
+
+# 4) 验证：项目列表与既有分析结果齐全
+curl -s 127.0.0.1:8900/healthz          # "database":"ok"
+```
+
+回退方式：删掉 `.env` 中 `DATABASE_URL` 与 `VRS_PG_PASSWORD`，`docker-compose up -d --no-deps app`
+重启应用即回到 SQLite（旧文件未动）。
 
 ## 3. 常用运维命令
 
@@ -74,7 +104,7 @@ docker image prune -f           # 清理悬空旧镜像
 | `docker-compose down && docker-compose up -d` | 完整重建容器 |
 | `curl 127.0.0.1:8900/healthz` | 容器健康检查（公开，无需认证） |
 | `sudo tail -f /var/log/nginx/video-reverse-studio-error.log` | Nginx 错误日志 |
-| 备份 | `tar -czf vrs-data-$(date +%F).tar.gz ~/video-reverse-studio/data` |
+| 备份 | `tar -czf vrs-data-$(date +%F).tar.gz ~/video-reverse-studio/data`（含 `data/pg` 数据库与上传文件） |
 
 ## 4. 注意事项
 
@@ -82,7 +112,8 @@ docker image prune -f           # 清理悬空旧镜像
 - **⚠️ compose v1 重建容器的坑（Engine 29 兼容性）**：`docker-compose up -d --force-recreate` 和「镜像变化触发的自动重建」会报 `KeyError: 'ContainerConfig'` 并留下一个 `<hash>_video-reverse-studio` 的改名残留容器。因此**每次更新发布必须**：先 `docker rm -f video-reverse-studio`（如有 `<hash>_` 开头的残留容器也一并删除），再 `docker-compose up -d` 全新创建。全新创建路径不受影响。
 - **修改 `.env` 生效方式**：`docker-compose restart` 不会重读 env_file，需按上一条「删容器 + up -d」流程重建。
 - **认证开关**：`APP_PASSWORD` 留空 = 关闭登录（当前状态）；设置非空值即启用 HTTP Basic（`/healthz` 始终公开）。
-- **内存**：整机 4GB 且与 enstud 共用，容器 `mem_limit: 1g`；上传超大视频时分析进程与 ffmpeg 均在容器内受此约束。
+- **内存**：整机 4GB 且与 enstud 共用，应用容器 `mem_limit: 1g`、db 容器 `384m`（已按小规格调优 `max_connections=40 / shared_buffers=64MB`）；上传超大视频时分析进程与 ffmpeg 均在应用容器内受此约束。
+- **数据库**：PostgreSQL 18（`postgres:18-alpine`，不映射宿主端口，仅 compose 内网可达）。密码存服务器 `.env` 的 `VRS_PG_PASSWORD`，`DATABASE_URL` 用同一密码、主机名 `db`——改密码需两处同改并按 compose v1 流程重建容器。`data/pg` 是数据库数据目录，勿手动改动其中文件。
 - **带宽 3Mbps**：上传 500MB 视频约需 20+ 分钟，属正常现象；必要时调小 `MAX_UPLOAD_MB`。
 - **SSE**：进度推送依赖 Nginx 站点配置中的 `proxy_buffering off`，勿移除。
 - **API Key**：仅存服务器 `.env`（不在镜像内，`.dockerignore` 已排除）。
