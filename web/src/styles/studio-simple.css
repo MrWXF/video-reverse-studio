@@ -127,7 +127,7 @@ html[data-style] body::after {
   border: 0;
 }
 
-/* ---- Left icon rail (稿A) ---- */
+/* ---- Left icon rail (稿A)：76px 图标态 ↔ 208px 展开态（显示中文说明） ---- */
 .rr-rail {
   position: sticky;
   top: 0;
@@ -143,6 +143,13 @@ html[data-style] body::after {
   border-right: 1px solid var(--line);
   background: var(--nav-bg);
   backdrop-filter: blur(18px);
+  transition: width 200ms ease;
+}
+
+.rr-rail.is-open {
+  align-items: stretch;
+  width: 208px;
+  padding: 16px 14px 18px;
 }
 
 .rr-rail-logo {
@@ -158,6 +165,11 @@ html[data-style] body::after {
   transition: transform 160ms ease;
 }
 
+.rr-rail.is-open .rr-rail-logo {
+  align-self: flex-start;
+  margin-left: 3px;
+}
+
 .rr-rail-logo:hover {
   transform: translateY(-1px);
 }
@@ -169,13 +181,27 @@ html[data-style] body::after {
 
 .rr-rail-link {
   position: relative;
-  display: grid;
+  display: flex;
   width: 46px;
   height: 46px;
-  place-items: center;
+  flex: none;
+  align-items: center;
+  justify-content: center;
   border-radius: 13px;
   color: var(--muted);
   transition: color 150ms ease, background 150ms ease;
+}
+
+.rr-rail-link svg,
+.rr-rail-toggle svg {
+  flex: none;
+}
+
+.rr-rail.is-open .rr-rail-link {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 0 12px;
 }
 
 .rr-rail-link:hover,
@@ -196,6 +222,57 @@ html[data-style] body::after {
   transform: translateY(-50%);
 }
 
+.rr-rail.is-open .rr-rail-link.is-active::before {
+  left: -14px;
+}
+
+/* 菜单文字标签：收起时宽度为 0 不可见，展开时滑入（配合 rail 宽度过渡） */
+.rr-rail-label {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  transition: max-width 200ms ease, opacity 160ms ease 40ms;
+}
+
+.rr-rail.is-open .rr-rail-label {
+  max-width: 132px;
+  opacity: 1;
+}
+
+/* 展开/收起切换按钮（rail 底部） */
+.rr-rail-toggle {
+  display: flex;
+  width: 46px;
+  height: 40px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 11px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.rr-rail.is-open .rr-rail-toggle {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 0 12px;
+}
+
+.rr-rail-toggle:hover {
+  color: var(--ink);
+  background: var(--surface-soft);
+}
+
 .rr-rail-spacer {
   flex: 1;
   min-height: 12px;
@@ -213,6 +290,11 @@ html[data-style] body::after {
   font-family: var(--mono);
   font-size: 9px;
   font-weight: 750;
+}
+
+.rr-rail.is-open .rr-avatar {
+  align-self: flex-start;
+  margin-left: 4px;
 }
 
 /* ---- Top bar + main column ---- */

@@ -1,4 +1,5 @@
-﻿import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+﻿import { useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { fetchHealth } from "../api/endpoints";
 import { useApiQuery } from "../hooks/useApiQuery";
@@ -40,7 +41,26 @@ function crumbFor(pathname: string): string {
   return "工作台";
 }
 
+/** 侧栏展开状态持久化键：localStorage 里存 "0" 表示收起，其余（含首次访问）默认展开。 */
+const RAIL_OPEN_KEY = "rr-rail-open";
+
 export function AppLayout() {
+  // 左侧菜单栏可展开（显示中文说明）/收起（仅图标），选择记忆在 localStorage。
+  const [railOpen, setRailOpen] = useState(() => {
+    try {
+      return localStorage.getItem(RAIL_OPEN_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(RAIL_OPEN_KEY, railOpen ? "1" : "0");
+    } catch {
+      /* localStorage 不可用（隐私模式等）时静默跳过，仅本次会话生效 */
+    }
+  }, [railOpen]);
+
   const health = useApiQuery((signal) => fetchHealth(signal), []);
   const navigate = useNavigate();
   const location = useLocation();
@@ -67,7 +87,7 @@ export function AppLayout() {
         跳到主要内容
       </a>
       <div className="rr-app">
-        <nav className="rr-rail" aria-label="主导航">
+        <nav className={`rr-rail${railOpen ? " is-open" : ""}`} aria-label="主导航">
           <NavLink className="rr-rail-logo" to="/reverse" aria-label="ReelReverse 首页">
             <Icon name="film" size={20} />
           </NavLink>
@@ -82,14 +102,28 @@ export function AppLayout() {
                 aria-label={mode.label}
               >
                 <Icon name={mode.icon} size={20} />
+                <span className="rr-rail-label">{mode.label}</span>
               </NavLink>
             ))}
             <a className="rr-rail-link" href="/docs" target="_blank" rel="noreferrer" title="API 文档" aria-label="打开 API 文档">
               <Icon name="external" size={18} />
+              <span className="rr-rail-label">API 文档</span>
             </a>
           </div>
 
           <span className="rr-rail-spacer" />
+
+          <button
+            className="rr-rail-toggle"
+            type="button"
+            onClick={() => setRailOpen((open) => !open)}
+            aria-expanded={railOpen}
+            title={railOpen ? "收起菜单" : "展开菜单"}
+            aria-label={railOpen ? "收起菜单" : "展开菜单"}
+          >
+            <Icon name={railOpen ? "arrow-left" : "arrow-right"} size={16} />
+            <span className="rr-rail-label">{railOpen ? "收起菜单" : "展开菜单"}</span>
+          </button>
 
           <span className="rr-avatar" title="本地工作区" aria-label="本地工作区">LR</span>
         </nav>
