@@ -13,7 +13,8 @@ services:
       POSTGRES_PASSWORD: ${VRS_PG_PASSWORD:?请在 .env 配置 VRS_PG_PASSWORD}
       POSTGRES_DB: video_reverse_studio
     volumes:
-      - ./data/pg:/var/lib/postgresql/data
+      # PG18 官方镜像要求挂父目录：数据实际落在容器内 /var/lib/postgresql/18/
+      - ./data/pg:/var/lib/postgresql
     restart: unless-stopped
     # 服务器 4GB 内存与其他生产服务共用，压低 PG 内存占用并限制容器上限防 OOM。
     mem_limit: 384m
