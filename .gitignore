@@ -16,3 +16,8 @@ web/dist/
 
 # Claude Code local tooling (skills, fonts)
 .claude/
+
+# Agent local memory / one-off runner scripts
+.agents/
+run_claude_task.bat
+claude_task.log

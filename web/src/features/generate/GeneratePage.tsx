@@ -2,7 +2,9 @@
 import { useSearchParams } from "react-router-dom";
 
 import {
+  cancelGenerationJob,
   createPromptProject,
+  fetchGenerationCapabilities,
   fetchGenerationJobs,
   fetchPromptProject,
   fetchPromptProjects,
@@ -10,7 +12,7 @@ import {
   regeneratePromptProject,
   startGeneration,
 } from "../../api/endpoints";
-import type { GenerationJob, PromptBrief, PromptProject, PromptShot } from "../../api/types";
+import type { GenerationCapabilities, GenerationJob, PromptBrief, PromptProject, PromptShot } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { StatusBadge } from "../../components/StatusBadge";
 import { useApiQuery } from "../../hooks/useApiQuery";
@@ -59,11 +61,39 @@ const GENERATION_STATUS: Record<string, string> = {
   cancelled: "已取消",
 };
 
+// 生成任务 step 字段的人话翻译：shot-3-2-of-4 → 正在生成第 2/4 个镜头（镜头 3）
+function generationStepLabel(step: string | undefined): string {
+  if (!step) {
+    return "";
+  }
+  if (step === "queued") {
+    return "排队等待执行";
+  }
+  if (step === "submitting") {
+    return "正在提交给生成渠道";
+  }
+  if (step === "done") {
+    return "全部镜头生成完成";
+  }
+  if (step === "partial") {
+    return "部分镜头生成失败";
+  }
+  if (step === "failed" || step === "cancelled") {
+    return "";
+  }
+  const match = /^shot-(\d+)-(\d+)-of-(\d+)$/.exec(step);
+  if (match) {
+    return `正在生成第 ${match[2]}/${match[3]} 个镜头（镜头 ${match[1]}）`;
+  }
+  return step;
+}
+
 function isRunning(status: string | undefined): boolean {
   return status === "queued" || status === "running";
 }
 
-function modeNotice(metrics: Record<string, unknown> | undefined) {
+function ModeNotice({ metrics }: { metrics: Record<string, unknown> | undefined }) {
+  const openModelSettings = useUiStore((state) => state.openModelSettings);
   if (!metrics) {
     return null;
   }
@@ -80,6 +110,11 @@ function modeNotice(metrics: Record<string, unknown> | undefined) {
       <Icon name="alert" size={17} />
       <strong>{degraded ? "提示词生成发生降级" : "当前提示词使用 Mock 模式"}</strong>
       <span>{degraded ? reasons.slice(0, 2).join("；") : "未调用真实文本模型，仅用于验证流程。"}</span>
+      {mode === "mock" ? (
+        <button className="rr-text-btn" type="button" onClick={openModelSettings}>
+          配置模型 <Icon name="arrow-right" size={13} />
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -128,12 +163,98 @@ function PromptShotItem({ shot, onCopy }: { shot: PromptShot; onCopy: (shot: Pro
   );
 }
 
+function ProviderNotice({ capabilities }: { capabilities: GenerationCapabilities | null }) {
+  if (!capabilities) {
+    return null;
+  }
+  if (capabilities.mode === "unavailable") {
+    return (
+      <div className="execution-notice is-degraded" role="status">
+        <Icon name="alert" size={17} />
+        <strong>视频生成暂不可用</strong>
+        <span>{capabilities.reason || "当前生成渠道未就绪"}。</span>
+      </div>
+    );
+  }
+  if (capabilities.mode === "mock") {
+    return (
+      <div className="execution-notice" role="status">
+        <Icon name="alert" size={17} />
+        <strong>视频生成为本地 Mock 渠道</strong>
+        <span>
+          点击后会用 ffmpeg 渲染本地占位视频，验证「提示词 → 任务 → 成片」的完整链路，不代表真实模型效果；接入真实平台需在服务端配置 VIDEO_PROVIDER（适配器验证中）。
+        </span>
+      </div>
+    );
+  }
+  return null;
+}
+
+function GenerationJobCard({
+  job,
+  busy,
+  onCancel,
+}: {
+  job: GenerationJob;
+  busy: string;
+  onCancel: (job: GenerationJob) => void;
+}) {
+  const resultShots = job.result?.shots ?? [];
+  const stepLabel = generationStepLabel(job.step);
+  return (
+    <article className="rr-generation-job" key={job.id} data-status={job.status}>
+      <div className="rr-generation-job-top">
+        <div>
+          <strong>{job.provider} · {job.model}</strong>
+          <span>{generationLabel(job.status)}{stepLabel && isRunning(job.status) ? ` · ${stepLabel}` : ""}</span>
+        </div>
+        <div className="rr-generation-job-actions">
+          <span>{Math.round(job.progress * 100)}%</span>
+          {isRunning(job.status) ? (
+            <button
+              className="rr-text-btn"
+              type="button"
+              disabled={busy === `cancel-${job.id}`}
+              onClick={() => onCancel(job)}
+            >
+              取消
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {isRunning(job.status) ? <div className="rr-progress-track"><i style={{ width: `${Math.round(job.progress * 100)}%` }} /></div> : null}
+      {job.error ? <p className="rr-generation-error">{job.error}</p> : null}
+      {resultShots.length ? (
+        <div className="rr-generation-results">
+          {resultShots.map((shot) => (
+            <span className={`rr-generation-result is-${shot.status}`} key={shot.shot_index}>
+              镜头 {shot.shot_index}
+              {shot.download_url ? (
+                shot.media_type.startsWith("video") ? (
+                  <video controls preload="metadata" src={shot.download_url} aria-label={`镜头 ${shot.shot_index} 生成结果`} />
+                ) : (
+                  <a href={shot.download_url} target="_blank" rel="noreferrer">查看</a>
+                )
+              ) : (
+                <small>{shot.error || "处理中"}</small>
+              )}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
 function PromptDetail({ project }: { project: PromptProject }) {
   const showToast = useUiStore((state) => state.showToast);
   const jobsQuery = useApiQuery(
     (signal) => fetchGenerationJobs(project.id, signal),
     [project.id],
   );
+  const capabilitiesQuery = useApiQuery((signal) => fetchGenerationCapabilities(signal), []);
+  const capabilities = capabilitiesQuery.data;
+  const generationReady = capabilities?.ready ?? false;
   const [busy, setBusy] = useState("");
   const plan = project.plan;
   const planShots = plan?.shots ?? [];
@@ -153,11 +274,27 @@ function PromptDetail({ project }: { project: PromptProject }) {
       await operation();
       showToast(message, "success");
       jobsQuery.refresh();
+      return true;
     } catch (error) {
       showToast(error instanceof Error ? error.message : "操作失败", "error");
+      return false;
     } finally {
       setBusy("");
     }
+  };
+
+  const startVideoGeneration = async () => {
+    const started = await run("generate", () => startGeneration(project.id), "视频生成任务已排队，进度见下方生成记录");
+    if (started) {
+      // 滚动到生成记录区，让用户第一时间看到任务状态
+      window.setTimeout(() => {
+        document.querySelector(".rr-generation-history")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 120);
+    }
+  };
+
+  const cancelJob = (job: GenerationJob) => {
+    void run(`cancel-${job.id}`, () => cancelGenerationJob(job.id), "生成任务已取消");
   };
 
   const copyAll = () => {
@@ -188,8 +325,9 @@ function PromptDetail({ project }: { project: PromptProject }) {
             <button
               className="rr-btn rr-btn-primary"
               type="button"
-              disabled={Boolean(busy)}
-              onClick={() => void run("generate", () => startGeneration(project.id), "视频生成任务已排队")}
+              disabled={Boolean(busy) || !generationReady}
+              title={generationReady ? undefined : capabilities?.reason || "生成渠道未就绪"}
+              onClick={() => void startVideoGeneration()}
             >
               <Icon name="video" size={16} /> 生成视频
             </button>
@@ -219,7 +357,8 @@ function PromptDetail({ project }: { project: PromptProject }) {
         </div>
       ) : null}
 
-      {modeNotice(project.metrics)}
+      <ModeNotice metrics={project.metrics} />
+      <ProviderNotice capabilities={capabilities} />
       {project.error ? <div className="rr-inline-empty is-error rr-error-panel"><Icon name="alert" size={22} /><strong>生成失败</strong><p>{project.error}</p></div> : null}
 
       {plan ? (
@@ -268,29 +407,9 @@ function PromptDetail({ project }: { project: PromptProject }) {
             <button className="rr-icon-btn" type="button" onClick={jobsQuery.refresh} aria-label="刷新生成记录"><Icon name="refresh" size={16} /></button>
           </div>
           <div className="rr-generation-list">
-            {jobsQuery.data.map((job: GenerationJob) => {
-              const resultShots = job.result?.shots ?? [];
-              return (
-                <article className="rr-generation-job" key={job.id} data-status={job.status}>
-                  <div className="rr-generation-job-top">
-                    <div><strong>{job.provider} · {job.model}</strong><span>{generationLabel(job.status)}</span></div>
-                    <span>{Math.round(job.progress * 100)}%</span>
-                  </div>
-                  {isRunning(job.status) ? <div className="rr-progress-track"><i style={{ width: `${Math.round(job.progress * 100)}%` }} /></div> : null}
-                  {job.error ? <p className="rr-generation-error">{job.error}</p> : null}
-                  {resultShots.length ? (
-                    <div className="rr-generation-results">
-                      {resultShots.map((shot) => (
-                        <span className={`rr-generation-result is-${shot.status}`} key={shot.shot_index}>
-                          镜头 {shot.shot_index}
-                          {shot.download_url ? <a href={shot.download_url} target="_blank" rel="noreferrer">查看</a> : <small>{shot.error || "处理中"}</small>}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </article>
-              );
-            })}
+            {jobsQuery.data.map((job: GenerationJob) => (
+              <GenerationJobCard key={job.id} job={job} busy={busy} onCancel={cancelJob} />
+            ))}
           </div>
         </section>
       ) : null}

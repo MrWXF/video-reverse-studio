@@ -1392,3 +1392,90 @@ textarea.rr-input { resize: vertical; }
 .rr-file-icon svg {
   color: #ffffff;
 }
+
+/* ---- 模型配置面板（P0-a）---- */
+.rr-status-pill.is-clickable { cursor: pointer; border: none; font: inherit; }
+.rr-status-pill.is-clickable:hover { filter: brightness(1.05); text-decoration: underline; }
+
+.rr-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 90;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 7vh 18px 40px;
+  background: color-mix(in srgb, var(--ink, #111) 46%, transparent);
+  backdrop-filter: blur(3px);
+  overflow-y: auto;
+}
+.rr-dialog {
+  width: min(680px, 100%);
+  background: var(--surface, #fff);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 20px 22px 24px;
+  box-shadow: 0 24px 60px rgba(15, 12, 41, 0.28);
+}
+.rr-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.rr-dialog-head h2 { margin: 2px 0 0; color: var(--ink); font-size: 15px; }
+.rr-dialog-notice {
+  display: flex; gap: 9px; align-items: flex-start;
+  margin-top: 14px; padding: 11px 13px; border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: var(--accent-soft); font-size: 10.5px;
+}
+.rr-dialog-notice.is-ok { border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.09); }
+.rr-dialog-notice svg { flex: none; margin-top: 1px; color: var(--accent-strong); }
+.rr-dialog-notice.is-ok svg { color: #10b981; }
+.rr-dialog-notice strong { display: block; color: var(--ink); margin-bottom: 2px; }
+.rr-dialog-notice span { color: var(--body-text); line-height: 1.6; }
+
+.rr-model-section { margin-top: 16px; }
+.rr-model-section > h3 { margin: 0 0 8px; color: var(--ink); font-size: 11.5px; }
+.rr-model-status-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface-soft); margin-bottom: 6px;
+}
+.rr-model-status-row strong { display: block; color: var(--ink); font-size: 10.5px; }
+.rr-model-status-row span { color: var(--muted); font-size: 9.5px; }
+.rr-model-badge {
+  flex: none; display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px; font-size: 9px; font-weight: 700;
+  border: 1px solid var(--line); color: var(--muted); background: var(--surface);
+}
+.rr-model-badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.rr-model-badge.is-on { border-color: rgba(52, 211, 153, 0.4); color: #059669; }
+.rr-model-badge.is-on i { background: #10b981; }
+.rr-model-hint { color: var(--muted); font-size: 9.5px; line-height: 1.7; margin: 6px 0; }
+.rr-model-hint code, .rr-model-vars code {
+  padding: 1px 5px; border-radius: 5px; background: var(--surface-soft);
+  border: 1px solid var(--line); font-size: 9px; color: var(--accent-strong);
+}
+.rr-model-step { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; background: var(--surface); }
+.rr-model-step summary { cursor: pointer; padding: 9px 12px; color: var(--ink); font-size: 10.5px; font-weight: 700; }
+.rr-model-vars { width: 100%; border-collapse: collapse; font-size: 9.5px; }
+.rr-model-vars th { text-align: left; color: var(--muted); font-weight: 600; padding: 4px 10px; border-top: 1px solid var(--line); }
+.rr-model-vars td { padding: 5px 10px; border-top: 1px solid var(--line); color: var(--body-text); vertical-align: top; }
+.rr-model-vars td:first-child { white-space: nowrap; }
+
+/* ---- 镜头切分检查引导（P1）---- */
+.rr-timeline-cta {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+.rr-timeline-cta-icon {
+  flex: none; display: grid; place-items: center; width: 34px; height: 34px;
+  border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
+  color: var(--accent-strong);
+}
+.rr-timeline-cta strong { display: block; color: var(--ink); font-size: 11px; }
+.rr-timeline-cta span { color: var(--body-text); font-size: 9.5px; line-height: 1.6; }
+.rr-timeline-cta .rr-btn { margin-left: auto; }
+
+/* ---- 生成任务卡片增强（P0-c）---- */
+.rr-generation-job-actions { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 9.5px; }
+.rr-generation-result video {
+  width: 150px; max-width: 100%; border-radius: 7px; border: 1px solid var(--line);
+  background: #000; display: block; margin-top: 4px;
+}
+.rr-generation-result { align-items: flex-start; }

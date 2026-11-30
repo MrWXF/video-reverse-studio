@@ -257,6 +257,56 @@ export interface GenerationShotResult {
   warnings: string[];
 }
 
+export interface GenerationCapabilities {
+  provider: string;
+  label: string;
+  ready: boolean;
+  mode: string;
+  reason: string;
+  model: string;
+  aspect_ratios: string[];
+  max_active_jobs: number;
+  credential_configured: boolean;
+}
+
+export interface ModelSettingsVar {
+  name: string;
+  example: string;
+  note: string;
+}
+
+export interface ModelSettingsStep {
+  goal: string;
+  vars: ModelSettingsVar[];
+}
+
+export interface ModelSettings {
+  analysis_mode: "mock" | "live";
+  llm: {
+    provider: string;
+    model: string;
+    vision_model: string;
+    base_url_set: boolean;
+    api_key_set: boolean;
+    enabled: boolean;
+  };
+  asr: {
+    provider: string;
+    model: string;
+    api_key_set: boolean;
+    enabled: boolean;
+  };
+  video_generation: GenerationCapabilities;
+  pricing: {
+    configured: boolean;
+    currency: string;
+  };
+  setup: {
+    env_file: string;
+    steps: ModelSettingsStep[];
+  };
+}
+
 export interface GenerationJob {
   id: string;
   prompt_project_id: string;

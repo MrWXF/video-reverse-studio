@@ -21,6 +21,12 @@ from . import capacity
 from .llm import LLMGateway
 from .mock import MockScenarioError
 from .model_profiles import get_model_profile, validate_prompt_plan
+from .prompt_text import (
+    compose_shot_prompt,
+    derive_action_texts,
+    derive_subject_text,
+    is_cjk_text,
+)
 from .prompt_versions import create_prompt_version
 from .redaction import redact_exception
 from .reference import compact_reference
@@ -384,25 +390,12 @@ def _compose_prompt(
     brief: PromptBrief,
     global_style: str = "",
 ) -> str:
-    """Compose a baseline prompt when the model omitted or cleared the shot prompt."""
-    # 各槽位缺省时使用保守的英文兜底文案
-    subject = shot.subject or "the main subject"
-    action = shot.action or "performs a clear, visually readable action"
-    scene = shot.scene or "a clean cinematic environment"
-    lighting = shot.lighting or "cinematic natural lighting"
-    style = global_style or "commercial film look"
-    mood = brief.mood or "clear and engaging"
-    prompt = (
-        f"{shot.shot_type} shot of {subject}, {action}, in {scene}, "
-        f"{shot.camera_movement}, {lighting}, {style}, {mood} mood, "
-        f"{brief.aspect_ratio} aspect ratio, optimized for {brief.target_model}, "
-        "detailed texture, realistic motion, high production value"
-    )
-    # 附加最多 3 条实体一致性规则，保障跨镜连贯
-    rules = [rule for rule in brief.entity_bible.consistency_rules if rule][:3]
-    if rules:
-        prompt += ", continuity: " + "; ".join(rules)
-    return prompt
+    """Compose a baseline prompt when the model omitted or cleared the shot prompt.
+
+    语言跟随简报（zh 全中文 / en 全英文），句法按目标模型差异化，
+    主体与动作从简报内容派生，禁止占位词。
+    """
+    return compose_shot_prompt(shot, brief, global_style)
 
 
 def mock_prompt_plan(
@@ -436,6 +429,19 @@ def mock_prompt_plan(
     )
     entity_subject = _entity_subject(brief)
     entity_scene = _entity_scene(brief)
+    # 各镜头动作从创意描述子句派生，互不雷同且不含占位词；
+    # 主体来自首子句时动作从第二子句取，避免主体与动作重复
+    bible_has_entities = bool(
+        brief.entity_bible.products or brief.entity_bible.characters
+    )
+    shot_actions = derive_action_texts(brief, count, skip_first=not bible_has_entities)
+    # 英文提示词但简报是中文：无模型时无法翻译，显式告知用户
+    language_warnings: list[str] = []
+    if brief.language != "zh" and is_cjk_text(brief.idea):
+        language_warnings.append(
+            "简报为中文而提示词语言选择了英文，Mock 模式无法翻译，"
+            "英文提示词中保留了中文内容；配置真实模型后可获得纯英文输出。"
+        )
 
     # local 混入镜头序号并配合不同除数取模，让各维度取值互相错开
     for index in range(1, count + 1):
@@ -474,7 +480,7 @@ def mock_prompt_plan(
             shot_type=shot_type,
             camera_movement=movement,
             subject=entity_subject,
-            action="a clear, purposeful action",
+            action=shot_actions[(index - 1) % len(shot_actions)],
             scene=entity_scene,
             lighting=lighting,
             color_palette=palette,
@@ -498,7 +504,7 @@ def mock_prompt_plan(
         target_profile=get_model_profile(brief.target_model),
         shots=shots,
         assumptions=["Mock 模式不调用模型，结果仅用于流程演示。"],
-        warnings=["Mock 模式：未调用文本模型"],
+        warnings=["Mock 模式：未调用文本模型", *language_warnings],
     )
 
 
@@ -523,17 +529,20 @@ def _entity_subject(brief: PromptBrief) -> str:
     for item in [*bible.products, *bible.characters]:
         detail = item.appearance or item.description
         return f"{item.name}, {detail}" if detail else item.name
-    return "the product or protagonist"
+    # 实体设定为空：从创意描述派生主体，禁止 "the product or protagonist" 占位
+    return derive_subject_text(brief)
 
 
 def _entity_scene(brief: PromptBrief) -> str:
-    """Choose the first continuity scene or a neutral cinematic environment."""
+    """Choose the first continuity scene or derive one from the brief."""
     bible = brief.entity_bible
     if bible.scenes:
         item = bible.scenes[0]
         detail = item.appearance or item.description
         return f"{item.name}, {detail}" if detail else item.name
-    return "a clean cinematic environment"
+    # 场景难以从创意文本可靠派生（易与主体/动作子句重复），
+    # 实体设定缺失时使用语言对应的保守默认场景，交给真实模型路径补全
+    return "简洁的电影感场景" if brief.language == "zh" else "a clean cinematic setting"
 
 
 def _entity_context(brief: PromptBrief) -> str:

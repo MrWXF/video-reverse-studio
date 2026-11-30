@@ -32,7 +32,7 @@ from ..schemas import (
     TimelineSplitRequest,
 )
 from ..serializers import job_payload, project_payload, shot_payload
-from ..services import capacity, media, pipeline, sse, task_queue, timeline, uploads
+from ..services import capacity, generation, media, pipeline, sse, task_queue, timeline, uploads
 from ..services.http_range import range_file_response
 from ..services.reference import (
     aspect_ratio_for,
@@ -96,6 +96,94 @@ def healthz(db: Session = Depends(get_db)) -> dict:
     if not database_ok:
         return JSONResponse(status_code=503, content=payload)
     return payload
+
+
+@router.get(
+    "/api/settings/model",
+    summary="查看模型配置状态与接入指引",
+    description=(
+        "返回文本/视觉、语音转写、视频生成三类提供方的当前配置状态"
+        "（仅布尔与名称，不泄露密钥），以及切换到真实模型的 .env 配置指引。"
+    ),
+)
+def model_settings() -> dict:
+    """Return non-secret provider configuration status plus setup guidance."""
+    settings = get_settings()
+    llm_enabled = settings.llm_provider.lower() != "mock" and bool(settings.llm_api_key)
+    analysis_mode = "live" if llm_enabled else "mock"
+    pricing_configured = bool(
+        settings.llm_input_price_per_million or settings.llm_output_price_per_million
+    )
+    return {
+        "analysis_mode": analysis_mode,
+        "llm": {
+            "provider": settings.llm_provider,
+            "model": settings.llm_model,
+            "vision_model": settings.vision_model,
+            "base_url_set": bool(settings.llm_base_url),
+            "api_key_set": bool(settings.llm_api_key),
+            "enabled": llm_enabled,
+        },
+        "asr": {
+            "provider": settings.asr_provider,
+            "model": settings.asr_model,
+            "api_key_set": bool(settings.asr_api_key),
+            "enabled": settings.asr_provider.lower() != "none" and bool(settings.asr_api_key),
+        },
+        "video_generation": generation.capabilities(settings),
+        "pricing": {
+            "configured": pricing_configured,
+            "currency": settings.cost_currency,
+        },
+        "setup": {
+            "env_file": ".env（仓库根目录，改完需重启服务）",
+            "steps": [
+                {
+                    "goal": "启用真实文本与视觉分析",
+                    "vars": [
+                        {
+                            "name": "LLM_PROVIDER",
+                            "example": "openai",
+                            "note": "任何 OpenAI 兼容网关（OpenAI / DeepSeek / 通义 / 私有网关）",
+                        },
+                        {"name": "LLM_API_KEY", "example": "sk-...", "note": "网关密钥"},
+                        {
+                            "name": "LLM_BASE_URL",
+                            "example": "https://api.deepseek.com/v1",
+                            "note": "自定义网关时必填，注意带 /v1",
+                        },
+                        {
+                            "name": "LLM_MODEL",
+                            "example": "gpt-4o-mini",
+                            "note": "文本模型，负责提示词生成",
+                        },
+                        {
+                            "name": "VISION_MODEL",
+                            "example": "gpt-4o",
+                            "note": "可选；视觉模型，负责上传视频的逐镜画面分析",
+                        },
+                    ],
+                },
+                {
+                    "goal": "启用语音转写（可选，分析台词）",
+                    "vars": [
+                        {"name": "ASR_PROVIDER", "example": "openai", "note": "none 表示关闭"},
+                        {"name": "ASR_API_KEY", "example": "sk-...", "note": "转写服务密钥"},
+                    ],
+                },
+                {
+                    "goal": "接入真实视频生成平台（适配器验证中）",
+                    "vars": [
+                        {
+                            "name": "VIDEO_PROVIDER",
+                            "example": "mock",
+                            "note": "当前仅支持 mock 本地占位；真实平台适配完成后开放",
+                        },
+                    ],
+                },
+            ],
+        },
+    }
 
 
 @router.post(

@@ -5,6 +5,7 @@ import time
 
 from ..prompts import load_catalog
 from ..schemas import ShotAnalysis
+from .prompt_text import to_english
 
 
 class MockScenarioError(RuntimeError):
@@ -62,9 +63,13 @@ def mock_analysis(
     ]
     if transcript:
         evidence.append(f"已纳入台词特征：{transcript[:100]}")
+    # 实拍镜头配自然光描述，其余来源配程序化描述，与 origin 保持一致
+    lighting = "自然柔光" if origin == "filmed" else "程序化布光"
+    # 组装纯英文提示词：中文词表术语先翻译再拼接，避免"远景 of 人物"式混排
     prompt = (
-        f"{style} {shot_type} of {subject} in {scene}, {move}, "
-        f"cinematic lighting, shallow depth of field, 35mm lens, "
+        f"{to_english(style)} {to_english(shot_type)} of {to_english(subject)} "
+        f"in {to_english(scene)}, {to_english(move)}, "
+        f"{to_english(lighting)}, shallow depth of field, 35mm lens, "
         f"color palette {', '.join(palette)}, 24fps"
     )
     if transcript:
@@ -76,8 +81,7 @@ def mock_analysis(
         subject=subject,
         scene=scene,
         visual_style=style,
-        # 实拍镜头配自然光描述，其余来源配程序化描述，与 origin 保持一致
-        lighting="自然柔光" if origin == "filmed" else "程序化布光",
+        lighting=lighting,
         color_palette=palette,
         origin=origin,
         confidence=confidence,

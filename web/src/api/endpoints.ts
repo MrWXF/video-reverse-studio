@@ -1,8 +1,10 @@
 import { api } from "./client";
 import type {
   CostEstimate,
+  GenerationCapabilities,
   GenerationJob,
   HealthStatus,
+  ModelSettings,
   ProjectCost,
   ProjectDetail,
   ProjectSummary,
@@ -14,6 +16,14 @@ import type {
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
   return api<HealthStatus>("/healthz", { signal });
+}
+
+export function fetchModelSettings(signal?: AbortSignal): Promise<ModelSettings> {
+  return api<ModelSettings>("/api/settings/model", { signal });
+}
+
+export function fetchGenerationCapabilities(signal?: AbortSignal): Promise<GenerationCapabilities> {
+  return api<GenerationCapabilities>("/api/generation/capabilities", { signal });
 }
 
 export function fetchQuality(days = 30, signal?: AbortSignal): Promise<QualityDashboard> {
@@ -138,4 +148,10 @@ export function startGeneration(
     `/api/prompt-projects/${encodeURIComponent(projectId)}/generation-jobs`,
     { method: "POST", body: JSON.stringify(payload) },
   );
+}
+
+export function cancelGenerationJob(jobId: string): Promise<GenerationJob> {
+  return api<GenerationJob>(`/api/generation-jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
 }

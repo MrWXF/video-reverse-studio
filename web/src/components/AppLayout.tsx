@@ -3,7 +3,9 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { fetchHealth } from "../api/endpoints";
 import { useApiQuery } from "../hooks/useApiQuery";
+import { useUiStore } from "../store/uiStore";
 import { Icon, type IconName } from "./Icon";
+import { ModelSettingsDialog } from "./ModelSettingsDialog";
 import { Toast } from "./Toast";
 
 const MODES: Array<{ to: string; label: string; icon: IconName }> = [
@@ -62,6 +64,7 @@ export function AppLayout() {
   }, [railOpen]);
 
   const health = useApiQuery((signal) => fetchHealth(signal), []);
+  const openModelSettings = useUiStore((state) => state.openModelSettings);
   const navigate = useNavigate();
   const location = useLocation();
   const status = ModeLabel({
@@ -131,10 +134,16 @@ export function AppLayout() {
         <div className="rr-wrap">
           <header className="rr-topbar">
             <span className="rr-crumb">{crumbFor(location.pathname)}</span>
-            <span className={`rr-status-pill is-${status.tone}`} title={status.detail} aria-live="polite">
+            <button
+              className={`rr-status-pill is-${status.tone} is-clickable`}
+              type="button"
+              title={`${status.detail} · 点击查看模型配置`}
+              aria-live="polite"
+              onClick={openModelSettings}
+            >
               <i aria-hidden="true" />
               {status.text}
-            </span>
+            </button>
             <span className="rr-topbar-spacer" />
             <button className="rr-btn rr-btn-primary rr-topbar-cta" type="button" onClick={startAnalysis}>
               <Icon name="plus" size={15} /> 新建分析
@@ -164,6 +173,7 @@ export function AppLayout() {
           </button>
         </nav>
       </div>
+      <ModelSettingsDialog />
       <Toast />
     </>
   );

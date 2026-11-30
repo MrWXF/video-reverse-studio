@@ -96,6 +96,7 @@ function Usage({ projectId }: { projectId: string }) {
 }
 
 function ExecutionNotice({ metrics }: { metrics: Record<string, unknown> | undefined }) {
+  const openModelSettings = useUiStore((state) => state.openModelSettings);
   if (!metrics) {
     return null;
   }
@@ -116,6 +117,11 @@ function ExecutionNotice({ metrics }: { metrics: Record<string, unknown> | undef
       {mode === "mock" ? <span>未调用真实模型，镜头内容与提示词仅用于流程验证。</span> : null}
       {asrStatus === "failed" ? <span>ASR 未完成，台词字段可能为空。</span> : null}
       {reasons.length ? <span>{reasons.slice(0, 2).join("；")}</span> : null}
+      {mode === "mock" ? (
+        <button className="rr-text-btn" type="button" onClick={openModelSettings}>
+          配置模型 <Icon name="arrow-right" size={13} />
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -188,6 +194,8 @@ export function ProjectDetail({ projectId, onChanged }: { projectId: string; onC
   const showToast = useUiStore((state) => state.showToast);
   const query = useApiQuery((signal) => fetchProject(projectId, signal), [projectId]);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const timelineRef = useRef<HTMLDetailsElement>(null);
+  const timelineAutoOpened = useRef(false);
   const project = query.data;
   const running = isRunning(project?.status);
   const [recipeText, setRecipeText] = useState("");
@@ -196,6 +204,20 @@ export function ProjectDetail({ projectId, onChanged }: { projectId: string; onC
   const previousStatus = useRef<JobStatus | null>(null);
 
   useJobEvents(project?.job?.id, running, query.refresh);
+
+  // 分析完成后自动展开时间轴编辑区（仅首次；用户手动收起后不再强开）
+  useEffect(() => {
+    if (project?.status === "done" && !timelineAutoOpened.current) {
+      timelineAutoOpened.current = true;
+      timelineRef.current?.setAttribute("open", "");
+    }
+  }, [project?.status]);
+
+  // 跳转到时间轴编辑区并确保展开（供「去检查切分」按钮使用）
+  const focusTimeline = () => {
+    timelineRef.current?.setAttribute("open", "");
+    timelineRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   useEffect(() => {
     if (!project?.shots.length) {
@@ -352,6 +374,15 @@ export function ProjectDetail({ projectId, onChanged }: { projectId: string; onC
           <details className="rr-more-menu">
             <summary className="rr-btn rr-btn-ghost" aria-label="更多项目操作"><Icon name="more" size={17} /></summary>
             <div className="rr-more-menu-panel">
+              {canDownload ? (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => { void run("reanalyze", () => reanalyzeProject(project.id), "已重新开始分析"); }}
+                >
+                  <Icon name="refresh" size={15} /> 重新分析
+                </button>
+              ) : null}
               {canDownload ? <a href={`${project.recipe_url}?format=json`} download><Icon name="document" size={15} /> 下载 JSON</a> : null}
               <button
                 type="button"
@@ -375,6 +406,19 @@ export function ProjectDetail({ projectId, onChanged }: { projectId: string; onC
       </header>
 
       <ExecutionNotice metrics={project.job?.metrics} />
+
+      {project.status === "done" && shots.length >= 2 ? (
+        <div className="rr-timeline-cta" role="note">
+          <span className="rr-timeline-cta-icon"><Icon name="layers" size={18} /></span>
+          <div>
+            <strong>建议花 30 秒检查一遍镜头切分</strong>
+            <span>自动切分难免有偏差：拖动分界线微调边界，或对错切的镜头拆分、合并、局部重分析，改完会自动更新分析结果。</span>
+          </div>
+          <button className="rr-btn rr-btn-secondary rr-btn-sm" type="button" onClick={focusTimeline}>
+            去检查切分 <Icon name="arrow-right" size={14} />
+          </button>
+        </div>
+      ) : null}
 
       {running ? (
         <div className="rr-analysis-progress">
@@ -425,7 +469,7 @@ export function ProjectDetail({ projectId, onChanged }: { projectId: string; onC
 
           {selectedShot ? <ShotFocus shot={selectedShot} position={selectedPosition} project={project} /> : null}
 
-          <details className="rr-card rr-fold rr-timeline-fold" id="timeline">
+          <details className="rr-card rr-fold rr-timeline-fold" id="timeline" ref={timelineRef}>
             <summary>
               <span className="rr-fold-icon"><Icon name="layers" size={17} /></span>
               <span><strong>镜头时间轴与边界微调</strong><small>拖拽分界、拆分、合并或局部重分析</small></span>
