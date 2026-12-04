@@ -1,5 +1,33 @@
 # 生产部署日志
 
+## 2026-12-04 发布：commit 809e73d（release/2026-12 首发）
+
+| 项目 | 内容 |
+|------|------|
+| 部署 commit | `809e73d`（ASR 阶段2落地：百炼 filetrans 句级时间戳转写 + 音频回调路由；另有 APT_MIRROR 构建参数、发布卫生清理） |
+| 发布分支 | `release/2026-12`（自 809e73d 切出） |
+| 部署方式 | DEPLOY.md §2 日常更新（tar → scp → build → 删容器 → up -d） |
+| 镜像 | `video-reverse-studio:latest` = `56ebd9a58614` |
+| 结果 | ✅ 成功 |
+
+### 本次亮点
+
+1. **APT_MIRROR 构建参数首次生效**：apt 层 `Fetched 135 MB in 12s (11.3 MB/s)`——与 11-30 同样的 135MB 依赖从 28 分钟仍未完成（30-60KB/s）变为 12 秒，服务器手改 sed 的临时方案彻底退役。
+2. **ASR filetrans 代码上线（未启用）**：服务器 `.env` 未配 `ASR_*`，`ASR_PROVIDER` 仍为 none；待申请百炼 key 后设置 `ASR_PROVIDER=dashscope` + `ASR_API_KEY` + `ASR_PUBLIC_BASE_URL=http://49.234.13.105:9004` 并重建容器即可启用。
+3. 发布卫生清理生效：包体积 7.0MB → 616K（移除 debug.log/docker/ 等遗留）。
+
+### 过程记录
+
+- 前端无改动（`git diff efa6693..HEAD -- web/ app/static/` 为空）→ 跳过 npm build，产物仍为 `index-B7xOf90e.js`。
+- tar 排除清单按 DEPLOY.md（另排除 `.claude/.agents/.pytest_cache/.ruff_cache`）；泄漏扫描干净；md5 本地/服务器一致（`6cd0e215…`）。
+- GitHub 推送中途双向中断（直连 reset、Clash 节点无响应），稍后恢复，`main` 与 `release/2026-12` 最终均推送成功。
+- 重建前无 `<hash>_` 残留容器；db 容器 Up 5 days 未动；`docker image prune` 回收 232.6MB。
+
+### 验证结果
+
+- 服务器 healthz：`status:ok`、`database:ok`（PG）、`llm_enabled:true + live`、`auth_enabled:true`；`docker ps`：app `Up (healthy)`、db `Up 5 days (healthy)`。
+- 本机 9004：healthz ok；**新路由 `GET /asr-audio/bogus` 返回 404（非 401）**——路由与公开白名单已在生产生效；`/app` SPA（带 Basic 认证）200。
+
 ## 2026-11-30 → 2026-12-01 发布：commit efa6693
 
 | 项目 | 内容 |
