@@ -27,8 +27,7 @@
 tar -czf /tmp/vrs.tar.gz --exclude=.git --exclude=.venv --exclude=data \
     --exclude=.idea --exclude='**/__pycache__' --exclude=.env \
     --exclude=web/node_modules --exclude=.npm-cache --exclude='*.egg-info' \
-    --exclude=deploy-package.tar.gz --exclude=docker --exclude=docker-compose.prod.yml \
-    --exclude=debug.log .
+    --exclude=deploy-package.tar.gz --exclude=debug.log .
 
 # 2) 上传并解压
 ssh ubuntu@49.234.13.105 "mkdir -p ~/video-reverse-studio"
@@ -52,15 +51,14 @@ cd web && npm install && npm run build && cd ..
 tar -czf /tmp/vrs.tar.gz --exclude=.git --exclude=.venv --exclude=data \
     --exclude=.idea --exclude='**/__pycache__' --exclude=.env \
     --exclude=web/node_modules --exclude=.npm-cache --exclude='*.egg-info' \
-    --exclude=deploy-package.tar.gz --exclude=docker --exclude=docker-compose.prod.yml \
-    --exclude=debug.log .
+    --exclude=deploy-package.tar.gz --exclude=debug.log .
 scp /tmp/vrs.tar.gz ubuntu@49.234.13.105:~/
 
 # 服务器
 ssh ubuntu@49.234.13.105
 cd ~/video-reverse-studio
 tar -xzf ~/vrs.tar.gz -C .
-docker-compose build            # 重建镜像
+docker-compose build            # 重建镜像（compose 已自动传 APT_MIRROR=腾讯云内网 apt 镜像，无需再手动改 sed）
 docker rm -f video-reverse-studio   # ⚠️ 必须先删旧容器，见下方注意事项（db 容器无需删）
 docker-compose up -d            # 全新创建（data 卷保留，分析结果不丢）
 docker image prune -f           # 清理悬空旧镜像

@@ -37,6 +37,9 @@ services:
   app:
     build:
       context: .
+      args:
+        # 腾讯云内网 apt 镜像：官方源直连仅 ~50KB/s，ffmpeg 依赖层 1 小时 → 5 分钟（详见 Dockerfile APT_MIRROR）
+        APT_MIRROR: mirrors.cloud.tencent.com
     image: video-reverse-studio:latest
     container_name: video-reverse-studio
     env_file:

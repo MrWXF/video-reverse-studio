@@ -12,7 +12,14 @@ ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 
 # ffmpeg/ffprobe：分镜检测、关键帧抽取、音频提取依赖
 # curl：容器健康检查依赖
-RUN apt-get update \
+# APT_MIRROR：可选 apt 镜像加速。腾讯云直连 deb.debian.org 仅 ~50KB/s（135MB 依赖约 1 小时），
+# 换内网 mirrors.cloud.tencent.com 约 5 分钟。本地构建不传该参数即用官方源。
+ARG APT_MIRROR=""
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null \
+        || sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl \
     && rm -rf /var/lib/apt/lists/*
 
