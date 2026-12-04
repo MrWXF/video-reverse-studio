@@ -1,7 +1,8 @@
 # ASR（语音转写）供应商接入设计
 
-- 状态：**设计稿，未实施**（2026-12-04）
+- 状态：**阶段 2 已实施**（2026-12-04，代码与测试落地，待配置 key 启用）；阶段 1 本就零代码，见 §3
 - 结论先行：分两阶段。阶段 1 接 SiliconFlow SenseVoiceSmall，**零代码、纯配置**即可让台词转写上线；阶段 2 接阿里云百炼 filetrans 获得**句级时间戳**，支撑时间轴字幕对齐。
+- 阶段 2 实现落点：`app/services/asr.py`（`dashscope` 别名改走 filetrans 适配器 + 进程内短时音频令牌注册表）、`GET /asr-audio/{token}`（公开回调路由，复用 Range 文件响应）、`security.py` 公开白名单、新配置 `ASR_PUBLIC_BASE_URL`；测试 `tests/test_asr.py`（13 例，含毫秒→秒映射、失败降级、免 Basic 认证回调）。
 
 ## 1. 现状：代码侧已就绪，缺的只是供应商
 
@@ -13,7 +14,7 @@
 | 模型配置入口已回显 ASR 状态（provider/model/enabled） | `app/api/routes.py:128-131` |
 | 转写结果进时间轴对齐（`_align_transcripts`）与 LLM 分析上下文 | `app/services/timeline.py`、`pipeline.py` |
 
-一个需要修正的遗留问题：`asr.py` 的 provider 别名表里有 `dashscope`，但经查证（见下）DashScope **并不提供** `/audio/transcriptions` 端点——该别名目前名不副实，实施阶段 2/3 时应改指向新的百炼适配器。
+一个需要修正的遗留问题：`asr.py` 的 provider 别名表里有 `dashscope`，但经查证（见下）DashScope **并不提供** `/audio/transcriptions` 端点——该别名目前名不副实。**已随阶段 2 实施修复**：`dashscope` 现在路由到 filetrans 适配器。
 
 ## 2. 候选供应商核实结论（2026-12-04，官方文档）
 

@@ -131,12 +131,14 @@ class BasicAuthMiddleware:
             return
 
         settings = get_settings()
-        # 公开白名单：健康检查、令牌式分享页/接口、静态资源
+        # 公开白名单：健康检查、令牌式分享页/接口、静态资源、
+        # 以及 ASR 临时音频回调（随机令牌本身就是凭据，与分享令牌同级）
         public_path = (
             scope["path"] == "/healthz"
             or scope["path"].startswith("/share/")
             or scope["path"].startswith("/api/shares/")
             or scope["path"].startswith("/static/")
+            or scope["path"].startswith("/asr-audio/")
         )
         if public_path:
             await self.app(scope, receive, send)

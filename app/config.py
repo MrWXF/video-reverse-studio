@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     asr_api_key: str = ""
     asr_base_url: str = "https://api.openai.com/v1"
     asr_model: str = "whisper-1"
+    # 本服务的公网入口（如 http://<服务器IP>:9004）。仅 dashscope filetrans 模式需要：
+    # 阿里云异步转写要求公网可访问的音频 URL，应用据此拼出 /asr-audio/<随机令牌> 回调地址
+    asr_public_base_url: str = ""
 
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"

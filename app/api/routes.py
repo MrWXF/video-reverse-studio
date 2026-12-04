@@ -32,7 +32,17 @@ from ..schemas import (
     TimelineSplitRequest,
 )
 from ..serializers import job_payload, project_payload, shot_payload
-from ..services import capacity, generation, media, pipeline, sse, task_queue, timeline, uploads
+from ..services import (
+    asr,
+    capacity,
+    generation,
+    media,
+    pipeline,
+    sse,
+    task_queue,
+    timeline,
+    uploads,
+)
 from ..services.http_range import range_file_response
 from ..services.reference import (
     aspect_ratio_for,
@@ -439,6 +449,20 @@ def get_shot_keyframe(
     if shot is None or not shot.keyframe_path:
         raise HTTPException(status_code=404, detail="文件不存在")
     path = _project_media_path(project_id, shot.keyframe_path, get_settings())
+    return range_file_response(path, request)
+
+
+@router.get("/asr-audio/{token}")
+def get_asr_audio(token: str, request: Request):
+    """Serve token-scoped audio for external ASR fetchers (public, short-lived).
+
+    阿里云 filetrans 异步转写只能经公网 URL 拉取音频：转写发起时注册随机令牌，
+    本路由即该回调地址。令牌一次性绑定单个音频文件、约 1 小时自动过期，
+    无效/过期一律 404，不泄露任何路径信息。
+    """
+    path = asr.resolve_audio_token(token)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="音频令牌无效或已过期")
     return range_file_response(path, request)
 
 
