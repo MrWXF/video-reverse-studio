@@ -21,3 +21,7 @@ web/dist/
 .agents/
 run_claude_task.bat
 claude_task.log
+run_claude_deploy.*
+
+# 本地运行日志
+debug.log
